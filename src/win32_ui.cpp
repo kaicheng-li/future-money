@@ -330,8 +330,8 @@ private:
 
         boll_ = control(L"BUTTON", L"BOLL", BS_OWNERDRAW | WS_TABSTOP, ID_MODE_BOLL);
         macd_ = control(L"BUTTON", L"MACD", BS_OWNERDRAW | WS_TABSTOP, ID_MODE_MACD);
-        main_ = control(L"EDIT", L"RB.SHFE", ES_AUTOHSCROLL | WS_TABSTOP, ID_MAIN, WS_EX_CLIENTEDGE);
-        contract_ = control(L"EDIT", L"I.DCE", ES_AUTOHSCROLL | WS_TABSTOP, ID_CONTRACT, WS_EX_CLIENTEDGE);
+        main_ = control(L"EDIT", L"RB", ES_AUTOHSCROLL | WS_TABSTOP, ID_MAIN, WS_EX_CLIENTEDGE);
+        contract_ = control(L"EDIT", L"2410", ES_AUTOHSCROLL | WS_TABSTOP, ID_CONTRACT, WS_EX_CLIENTEDGE);
         buffer_ = control(L"EDIT", L"0", ES_AUTOHSCROLL | WS_TABSTOP, ID_BUFFER, WS_EX_CLIENTEDGE);
         exchange_ = control(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, ID_EXCHANGE);
         for (const wchar_t* name : {L"郑商所", L"上期所", L"大商所", L"中金所", L"上期能源", L"广期所"})
@@ -362,7 +362,7 @@ private:
         chart_.create(hwnd_);
         log_ = control(L"EDIT", L"等待回测任务...", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, ID_LOG, WS_EX_CLIENTEDGE);
         SendMessageW(log_, WM_SETFONT, reinterpret_cast<WPARAM>(small_font_), TRUE);
-        status_ = label(L"就绪。主连代码非空时使用 AkShare；留空时使用 Tushare。", small_font_);
+        status_ = label(L"就绪。历史日线由各期货交易所官方数据源提供。", small_font_);
         progress_ = control(PROGRESS_CLASSW, L"", PBS_MARQUEE, ID_PROGRESS);
         ShowWindow(progress_, SW_HIDE);
 
@@ -517,8 +517,8 @@ private:
     void start_run() {
         if (running_) return;
         const Query request = query();
-        if (request.main_code.empty() && request.contract_code.empty()) {
-            MessageBoxW(hwnd_, L"请填写主连代码或期货代码。", L"参数不完整", MB_OK | MB_ICONINFORMATION);
+        if (request.main_code.empty() || request.contract_code.empty() || request.exchange.empty()) {
+            MessageBoxW(hwnd_, L"请填写主连代码、期货代码并选择交易所。\n例如：主连代码 RB，期货代码 2410。", L"参数不完整", MB_OK | MB_ICONINFORMATION);
             return;
         }
         running_ = true;

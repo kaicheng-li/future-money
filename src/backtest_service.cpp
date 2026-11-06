@@ -12,7 +12,7 @@ BacktestRun BacktestService::run(const Query& query) const {
         std::move(rows),
         query.mode,
         query.buffer,
-        query.main_code.empty() ? "Tushare" : "AkShare");
+        "OfficialExchange");
     auto analytics = analyze_backtest(result);
     return BacktestRun{std::move(result), std::move(analytics)};
 }

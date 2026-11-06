@@ -11,6 +11,7 @@ add_executable(ArbitrageTool WIN32
     src/win32_ui.cpp
     src/backtest_service.cpp
     src/analytics.cpp
+    src/official_exchange.cpp
     src/data.cpp
     src/strategy.cpp
     src/json.cpp
