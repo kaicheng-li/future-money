@@ -1,6 +1,7 @@
 #include "win32_ui.h"
 
 #include "backtest_service.h"
+#include "member_client.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -11,6 +12,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <cwchar>
+#include <ctime>
+#include <functional>
 #include <cstdlib>
 #include <iomanip>
 #include <memory>
@@ -37,9 +42,25 @@ constexpr COLORREF kGrid = RGB(229, 234, 241);
 
 enum : int {
     ID_MODE_BOLL = 100, ID_MODE_MACD, ID_MAIN, ID_CONTRACT, ID_BUFFER,
-    ID_START, ID_END, ID_EXCHANGE, ID_RUN, ID_EXPORT, ID_LOG, ID_PROGRESS,
+    ID_START, ID_END, ID_EXCHANGE, ID_RUN, ID_EXPORT, ID_LOG, ID_PROGRESS, ID_COPY, ID_RENEW,
     WM_BACKTEST_RESULT = WM_APP + 1
 };
+
+// 工作线程 → UI 线程:把一个回调投递到窗口消息循环里执行
+constexpr UINT WM_UI_CALL = WM_APP + 10;
+void post_ui(HWND target, std::function<void()> fn) {
+    auto* boxed = new std::function<void()>(std::move(fn));
+    if (!IsWindow(target) || !PostMessageW(target, WM_UI_CALL, 0, reinterpret_cast<LPARAM>(boxed))) delete boxed;
+}
+std::string json_string_value(const Json& value, const char* key) {
+    if (!value.is_object()) return {};
+    const auto& map = value.as_object(); const auto it = map.find(key);
+    return it != map.end() && it->second.is_string() ? it->second.as_string() : std::string();
+}
+void run_ui_call(LPARAM lp) {
+    std::unique_ptr<std::function<void()>> fn(reinterpret_cast<std::function<void()>*>(lp));
+    if (fn && *fn) (*fn)();
+}
 
 std::wstring wide(const std::string& value) {
     if (value.empty()) return {};
@@ -235,12 +256,16 @@ struct ResultPayload {
     bool ok = false;
     std::unique_ptr<BacktestRun> run;
     std::string error;
+    bool quota_error = false;   // 次数不足/会员到期
+    bool auth_error = false;    // 登录失效
+    bool has_info = false;
+    MemberInfo info;            // 本次回测后服务端返回的最新会员状态
 };
 
 class MainWindow {
 public:
-    MainWindow(HINSTANCE instance, BacktestService& service)
-        : instance_(instance), service_(service), chart_(instance), body_font_(make_font(14)),
+    MainWindow(HINSTANCE instance, BacktestService& service, MemberClient& member, MemberInfo info)
+        : instance_(instance), service_(service), member_(member), info_(std::move(info)), chart_(instance), body_font_(make_font(14)),
           small_font_(make_font(12)), title_font_(make_font(22, FW_SEMIBOLD)),
           section_font_(make_font(15, FW_SEMIBOLD)), value_font_(make_font(20, FW_SEMIBOLD)),
           background_brush_(CreateSolidBrush(kBackground)), edit_brush_(CreateSolidBrush(kCard)) {}
@@ -278,11 +303,14 @@ public:
 private:
     HINSTANCE instance_{};
     BacktestService& service_;
+    MemberClient& member_;
+    MemberInfo info_;
     HWND hwnd_{};
     HWND title_{};
     HWND strategy_label_{}, main_label_{}, contract_label_{}, buffer_label_{}, exchange_label_{}, start_label_{}, end_label_{};
     HWND main_{}, contract_{}, buffer_{}, exchange_{}, start_{}, end_{};
     HWND boll_{}, macd_{}, run_{}, export_{}, log_{}, status_{}, progress_{};
+    HWND member_label_{}, copy_{}, renew_{};
     HWND kpi_heading_{}, log_heading_{};
     std::array<HWND, 4> kpi_names_{};
     std::array<HWND, 4> kpi_values_{};
@@ -319,7 +347,10 @@ private:
     }
 
     void create_controls() {
-        title_ = label(L"套利回测工具", title_font_, SS_CENTER | SS_CENTERIMAGE);
+        title_ = label(L"套利回测工具", title_font_, SS_LEFT | SS_CENTERIMAGE);
+        member_label_ = label(L"", body_font_, SS_RIGHT | SS_CENTERIMAGE);
+        copy_ = control(L"BUTTON", L"复制邀请码", BS_OWNERDRAW | WS_TABSTOP, ID_COPY);
+        renew_ = control(L"BUTTON", L"购买 / 续费", BS_OWNERDRAW | WS_TABSTOP, ID_RENEW);
         strategy_label_ = label(L"策略");
         main_label_ = label(L"主连代码");
         contract_label_ = label(L"期货代码");
@@ -371,6 +402,7 @@ private:
         SendMessageW(contract_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
         SendMessageW(buffer_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
         set_mode(StrategyMode::Bollinger);
+        update_member_bar();
     }
 
     void move(HWND control_hwnd, int x, int y, int width, int height) {
@@ -380,7 +412,11 @@ private:
     void layout(int width, int height) {
         const int margin = 24;
         const int content_width = std::max(760, width - margin * 2);
-        move(title_, margin, 12, content_width, 42);
+        move(title_, margin, 12, std::min(200, content_width), 42);
+        const int right_edge = width - margin;
+        move(renew_, right_edge - 110, 16, 110, 34);
+        move(copy_, right_edge - 224, 16, 104, 34);
+        move(member_label_, margin + 210, 12, std::max(100, right_edge - 234 - (margin + 210)), 42);
 
         config_card_ = RECT{margin, 66, width - margin, 314};
         result_card_ = RECT{margin, 330, width - margin, std::max(540, height - 54)};
@@ -462,7 +498,7 @@ private:
         const bool disabled = (item.itemState & ODS_DISABLED) != 0;
         const bool selected = (item.CtlID == ID_MODE_BOLL && mode_ == StrategyMode::Bollinger) ||
                               (item.CtlID == ID_MODE_MACD && mode_ == StrategyMode::Macd);
-        const bool primary = item.CtlID == ID_RUN || selected;
+        const bool primary = item.CtlID == ID_RUN || item.CtlID == ID_RENEW || selected;
         COLORREF fill_color = primary ? kPrimary : RGB(242, 245, 248);
         COLORREF border_color = primary ? kPrimary : kBorder;
         COLORREF text_color = primary ? RGB(255, 255, 255) : kText;
@@ -514,6 +550,54 @@ private:
         return result;
     }
 
+    void update_member_bar() {
+        std::wostringstream o;
+        o << L"剩余 " << info_.remaining << L" 次";
+        if (info_.member_expires_at > 0) o << L"  ·  会员至 " << wide(MemberClient::format_date(info_.member_expires_at));
+        else if (info_.remaining > 0 && info_.earliest_expiry > 0) o << L"  ·  额度有效至 " << wide(MemberClient::format_date(info_.earliest_expiry));
+        else o << L"  ·  非会员";
+        if (!info_.invite_code.empty()) o << L"  ·  邀请码 " << wide(info_.invite_code);
+        set_text(member_label_, o.str());
+    }
+
+    void refresh_member_async() {
+        const MemberClient member = member_; const HWND target = hwnd_;
+        std::thread([this, member, target] {
+            const ApiResult me = member.me();
+            post_ui(target, [this, me] {
+                const MemberInfo fresh = MemberClient::parse_info(me);
+                if (fresh.valid) { info_ = fresh; update_member_bar(); }
+            });
+        }).detach();
+    }
+
+    void show_renew_dialog() {
+        std::wostringstream o;
+        o << L"会员套餐:¥" << number(info_.price, 0) << L" / " << info_.plan_quota << L" 次 / 1 年\r\n"
+          << L"续费后有效期从付款日起重新计算 1 年,剩余次数自动并入。\r\n\r\n"
+          << (info_.payment_hint.empty() ? std::wstring(L"请联系管理员付款开通。") : wide(info_.payment_hint))
+          << L"\r\n\r\n付款时请告知管理员你的注册手机号:" << wide(info_.phone)
+          << L"\r\n管理员确认后,点击“确定”即可刷新状态。";
+        MessageBoxW(hwnd_, o.str().c_str(), L"购买 / 续费", MB_OK | MB_ICONINFORMATION);
+        refresh_member_async();
+    }
+
+    void copy_invite() {
+        if (info_.invite_code.empty()) return;
+        const std::wstring text = L"我在用「套利回测工具」,注册时填写我的邀请码 " + wide(info_.invite_code) + L" 即可。";
+        if (!OpenClipboard(hwnd_)) return;
+        EmptyClipboard();
+        const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
+        if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+            if (void* ptr = GlobalLock(mem)) {
+                std::memcpy(ptr, text.c_str(), bytes); GlobalUnlock(mem);
+                if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+            } else GlobalFree(mem);
+        }
+        CloseClipboard();
+        set_text(status_, L"邀请码已复制。好友注册成功后,你将获得 " + std::to_wstring(info_.reward_per_invite) + L" 次使用机会。");
+    }
+
     void start_run() {
         if (running_) return;
         const Query request = query();
@@ -530,14 +614,37 @@ private:
 
         const HWND target = hwnd_;
         BacktestService* service = &service_;
-        std::thread([target, service, request] {
+        const MemberClient member = member_;
+        std::thread([target, service, request, member] {
             auto payload = std::make_unique<ResultPayload>();
+            auto refresh_info = [&] {
+                const MemberInfo fresh = MemberClient::parse_info(member.me());
+                if (fresh.valid) { payload->info = fresh; payload->has_info = true; }
+            };
+            std::string run_token;
+#ifndef ARBITRAGE_UI_PREVIEW
+            // 先在服务端预扣 1 次;失败(次数不足/网络不通/登录失效)则不执行回测
+            const ApiResult reserved = member.reserve();
+            if (!reserved.ok) {
+                payload->error = reserved.message;
+                payload->quota_error = reserved.code == "no_quota";
+                payload->auth_error = reserved.http_status == 401;
+                if (!reserved.network_error) refresh_info();
+                if (IsWindow(target)) PostMessageW(target, WM_BACKTEST_RESULT, 0, reinterpret_cast<LPARAM>(payload.release()));
+                return;
+            }
+            run_token = json_string_value(reserved.data, "run_token");
+#endif
             try {
                 payload->run = std::make_unique<BacktestRun>(service->run(request));
                 payload->ok = true;
             } catch (const std::exception& error) {
                 payload->error = error.what();
             }
+#ifndef ARBITRAGE_UI_PREVIEW
+            member.finish(run_token, payload->ok);   // 成功→确认扣除;失败→退还
+            refresh_info();
+#endif
             if (IsWindow(target)) PostMessageW(target, WM_BACKTEST_RESULT, 0, reinterpret_cast<LPARAM>(payload.release()));
         }).detach();
     }
@@ -565,6 +672,18 @@ private:
         running_ = false;
         SendMessageW(progress_, PBM_SETMARQUEE, FALSE, 0); ShowWindow(progress_, SW_HIDE);
         EnableWindow(run_, TRUE);
+        if (payload->has_info) { info_ = payload->info; update_member_bar(); }
+        if (payload->auth_error) {
+            set_text(status_, L"登录已失效,请重新启动程序并登录。");
+            MessageBoxW(hwnd_, L"登录已失效(可能在其他设备登录或被管理员重置),请重新启动程序并登录。", L"需要重新登录", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (payload->quota_error) {
+            set_text(log_, L"剩余次数不足或会员已到期,无法开始回测。");
+            set_text(status_, L"剩余次数不足,请购买/续费。");
+            show_renew_dialog();
+            return;
+        }
         if (!payload->ok || !payload->run) {
             set_text(log_, wide(payload->error));
             set_text(status_, L"执行失败，请检查数据源、代码和网络配置。");
@@ -627,7 +746,7 @@ private:
         case WM_CTLCOLORSTATIC: {
             HDC dc = reinterpret_cast<HDC>(wp);
             const HWND control_hwnd = reinterpret_cast<HWND>(lp);
-            const bool on_window_background = control_hwnd == title_ || control_hwnd == status_;
+            const bool on_window_background = control_hwnd == title_ || control_hwnd == status_ || control_hwnd == member_label_;
             SetBkMode(dc, OPAQUE);
             SetBkColor(dc, on_window_background ? kBackground : kCard);
             SetTextColor(dc, kText);
@@ -644,10 +763,13 @@ private:
                 case ID_MODE_MACD: set_mode(StrategyMode::Macd); return 0;
                 case ID_RUN: start_run(); return 0;
                 case ID_EXPORT: export_result(); return 0;
+                case ID_COPY: copy_invite(); return 0;
+                case ID_RENEW: show_renew_dialog(); return 0;
                 default: break;
                 }
             }
             break;
+        case WM_UI_CALL: run_ui_call(lp); return 0;
         case WM_BACKTEST_RESULT: finish_run(reinterpret_cast<ResultPayload*>(lp)); return 0;
         case WM_CLOSE:
             if (running_) { MessageBoxW(hwnd_, L"回测仍在运行，请等待任务完成后再关闭。", L"任务进行中", MB_OK | MB_ICONINFORMATION); return 0; }
@@ -659,10 +781,217 @@ private:
     }
 };
 
+// ===================== 登录 / 注册窗口 =====================
+// 左侧:GDI 双缓冲绘制的动态 K 线面板(30fps);右侧:纯色表单区(避免控件叠在动画上闪烁)。
+constexpr COLORREF kWhite = RGB(255, 255, 255);
+enum : int { LID_TAB_LOGIN = 11, LID_TAB_REG, LID_SUBMIT, LID_SEND };
+
+double hash01(long long n) {
+    unsigned long long x = static_cast<unsigned long long>(n) * 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 29; x *= 0xBF58476D1CE4E5B9ULL; x ^= x >> 32;
+    return static_cast<double>(x & 0xFFFFFF) / static_cast<double>(0x1000000);
+}
+double base_price(double i) { return 0.5 + 0.22 * std::sin(i * 0.17) + 0.12 * std::sin(i * 0.053 + 1.3); }
+double candle_price(long long i) { return base_price(static_cast<double>(i)) + (hash01(i) - 0.5) * 0.12; }
+
+COLORREF mix(COLORREF a, COLORREF b, double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    return RGB(static_cast<int>(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t),
+               static_cast<int>(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t),
+               static_cast<int>(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t));
+}
+double ease_out(double p) { p = std::clamp(p, 0.0, 1.0); return 1.0 - std::pow(1.0 - p, 3.0); }
+
+struct HeroState { DWORD started = 0; HFONT big{}, mid{}, small_font{}, num{}; };
+
+void paint_hero(HDC target, HWND hwnd, const HeroState& hs) {
+    RECT rc{}; GetClientRect(hwnd, &rc);
+    const int W = rc.right, H = rc.bottom;
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateCompatibleBitmap(target, W, H);
+    HGDIOBJ old_bmp = SelectObject(dc, bmp);
+    const double t = static_cast<double>(GetTickCount() - hs.started) / 1000.0;
+
+    // 渐变背景
+    const COLORREF top = RGB(7, 18, 37), bottom = RGB(14, 52, 104);
+    for (int y = 0; y < H; y += 2) {
+        SetDCBrushColor(dc, mix(top, bottom, static_cast<double>(y) / H));
+        RECT strip{0, y, W, y + 2}; FillRect(dc, &strip, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
+    // 网格
+    HPEN grid = CreatePen(PS_SOLID, 1, RGB(20, 42, 76)); HGDIOBJ old_pen = SelectObject(dc, grid);
+    for (int y = 60; y < H; y += 60) { MoveToEx(dc, 0, y, nullptr); LineTo(dc, W, y); }
+    SelectObject(dc, old_pen); DeleteObject(grid);
+
+    // 滚动 K 线
+    const double step = 24.0, scroll = t * 28.0;
+    const long long first = static_cast<long long>(std::floor(scroll / step));
+    const double offset = std::fmod(scroll, step);
+    auto py = [&](double v) { return static_cast<int>(H * 0.88 - v * H * 0.45); };
+    HPEN up_pen = CreatePen(PS_SOLID, 1, RGB(30, 120, 118)), down_pen = CreatePen(PS_SOLID, 1, RGB(130, 60, 76));
+    HBRUSH up_brush = CreateSolidBrush(RGB(26, 104, 104)), down_brush = CreateSolidBrush(RGB(112, 52, 68));
+    const int count = static_cast<int>(W / step) + 3;
+    for (int k = -1; k < count; ++k) {
+        const long long idx = first + k;
+        const double x = k * step - offset + step / 2;
+        const double o = candle_price(idx), c = candle_price(idx + 1);
+        const double hi = std::max(o, c) + hash01(idx * 7 + 1) * 0.05, lo = std::min(o, c) - hash01(idx * 7 + 2) * 0.05;
+        const bool up = c >= o;
+        SelectObject(dc, up ? up_pen : down_pen);
+        MoveToEx(dc, static_cast<int>(x), py(hi), nullptr); LineTo(dc, static_cast<int>(x), py(lo));
+        RECT body{static_cast<LONG>(x) - 6, py(std::max(o, c)), static_cast<LONG>(x) + 6, py(std::min(o, c)) + 1};
+        if (body.bottom - body.top < 2) body.bottom = body.top + 2;
+        FillRect(dc, &body, up ? up_brush : down_brush);
+    }
+    SelectObject(dc, old_pen);
+    DeleteObject(up_pen); DeleteObject(down_pen); DeleteObject(up_brush); DeleteObject(down_brush);
+
+    // 发光均线(粗线打底 + 细亮线)
+    std::vector<POINT> line;
+    for (int x = 0; x <= W; x += 6) line.push_back(POINT{x, py(base_price((x + scroll) / step))});
+    HPEN glow = CreatePen(PS_SOLID, 6, RGB(22, 62, 118)), core = CreatePen(PS_SOLID, 2, RGB(110, 185, 255));
+    SelectObject(dc, glow); Polyline(dc, line.data(), static_cast<int>(line.size()));
+    SelectObject(dc, core); Polyline(dc, line.data(), static_cast<int>(line.size()));
+    SelectObject(dc, old_pen); DeleteObject(glow); DeleteObject(core);
+
+    // 文案(依次淡入)+ 数字滚动
+    SetBkMode(dc, TRANSPARENT);
+    const COLORREF fade_to = RGB(10, 30, 60);
+    auto text_at = [&](const wchar_t* s, HFONT font, COLORREF color, int x, int y, double delay) {
+        const double p = ease_out((t - delay) / 0.7);
+        if (p <= 0) return;
+        SelectObject(dc, font); SetTextColor(dc, mix(fade_to, color, p));
+        TextOutW(dc, x, y + static_cast<int>((1.0 - p) * 16), s, static_cast<int>(wcslen(s)));
+    };
+    text_at(L"套利回测工具", hs.big, RGB(255, 255, 255), 40, 64, 0.1);
+    text_at(L"布林带 / MACD 策略一键回测", hs.mid, RGB(168, 190, 220), 42, 128, 0.35);
+    text_at(L"收益曲线 · 回撤指标 · 即时呈现", hs.mid, RGB(168, 190, 220), 42, 156, 0.5);
+    struct Stat { int target; const wchar_t* unit; int x; };
+    const Stat stats[] = {{100, L"次 / 年额度", 42}, {5, L"次 邀请奖励", 160}, {365, L"天 全年有效", 262}};
+    for (const auto& s : stats) {
+        const double p = ease_out((t - 0.7) / 1.3);
+        const std::wstring n = std::to_wstring(static_cast<int>(std::round(s.target * p)));
+        if (t > 0.7) {
+            SelectObject(dc, hs.num); SetTextColor(dc, RGB(120, 190, 255)); TextOutW(dc, s.x, 212, n.c_str(), static_cast<int>(n.size()));
+            SelectObject(dc, hs.small_font); SetTextColor(dc, RGB(140, 162, 194)); TextOutW(dc, s.x, 250, s.unit, static_cast<int>(wcslen(s.unit)));
+        }
+    }
+
+    BitBlt(target, 0, 0, W, H, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old_bmp); DeleteObject(bmp); DeleteDC(dc);
+}
+
+LRESULT CALLBACK hero_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    auto* hs = reinterpret_cast<HeroState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (message) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
+        return TRUE;
+    case WM_CREATE: SetTimer(hwnd, 1, 33, nullptr); return 0;
+    case WM_TIMER: InvalidateRect(hwnd, nullptr, FALSE); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_DESTROY: KillTimer(hwnd, 1); return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps);
+        if (hs) paint_hero(dc, hwnd, *hs);
+        EndPaint(hwnd, &ps); return 0;
+    }
+    default: break;
+    }
+    return DefWindowProcW(hwnd, message, wp, lp);
+}
+
 struct LoginState {
-    HINSTANCE instance{}; HWND window{}; HWND user{}; HWND password{}; HFONT font{}; HBRUSH brush{};
-    std::string expected_user; std::string expected_password; bool finished = false; bool success = false;
+    HINSTANCE instance{}; HWND window{}, hero{};
+    HWND phone{}, password{}, code{}, invite{}, tab_login{}, tab_reg{}, submit{}, send{}, message{}, hint{}, subtitle{};
+    HFONT font{}, title_font{}, small_font{}, tab_font{}; HBRUSH brush{};
+    MemberClient* client{}; MemberInfo* info{};
+    HeroState hero_state;
+    bool register_mode = false, busy = false, finished = false, success = false, message_error = false;
+    int cooldown = 0;
 };
+
+std::string json_string(const Json& value, const char* key) {
+    if (!value.is_object()) return {};
+    const auto& map = value.as_object(); const auto it = map.find(key);
+    return it != map.end() && it->second.is_string() ? it->second.as_string() : std::string();
+}
+
+bool valid_phone(const std::string& p) {
+    if (p.size() != 11 || p[0] != '1') return false;
+    return std::all_of(p.begin(), p.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+}
+
+void set_message(LoginState& s, const std::wstring& text, bool error) {
+    s.message_error = error; set_text(s.message, text);
+    InvalidateRect(s.message, nullptr, TRUE);
+}
+
+void layout_form(LoginState& s) {
+    const bool reg = s.register_mode;
+    ShowWindow(s.code, reg ? SW_SHOW : SW_HIDE); ShowWindow(s.send, reg ? SW_SHOW : SW_HIDE); ShowWindow(s.invite, reg ? SW_SHOW : SW_HIDE);
+    const int y = reg ? 392 : 292;
+    SetWindowPos(s.submit, nullptr, 450, y, 360, 46, SWP_NOZORDER);
+    SetWindowPos(s.message, nullptr, 450, y + 56, 360, 44, SWP_NOZORDER);
+    set_text(s.submit, s.busy ? L"请稍候…" : (reg ? L"注  册" : L"登  录"));
+    set_text(s.hint, reg ? L"注册即表示同意用户协议;被邀请人注册成功后,邀请人获得 +5 次使用机会"
+                         : L"忘记密码或需要开通会员?请联系管理员");
+    set_text(s.subtitle, reg ? L"使用手机号验证,创建新账号" : L"使用手机号登录你的账号");
+    InvalidateRect(s.tab_login, nullptr, TRUE); InvalidateRect(s.tab_reg, nullptr, TRUE);
+}
+
+void set_login_mode(LoginState& s, bool reg) {
+    if (s.busy) return;
+    s.register_mode = reg; set_message(s, L"", false); layout_form(s);
+    SetFocus(s.phone);
+}
+
+void do_send_code(LoginState& s) {
+    if (s.busy || s.cooldown > 0) return;
+    const std::string phone = text_utf8(s.phone);
+    if (!valid_phone(phone)) { set_message(s, L"请输入正确的 11 位手机号", true); SetFocus(s.phone); return; }
+    EnableWindow(s.send, FALSE); set_message(s, L"正在发送验证码…", false);
+    const MemberClient client = *s.client; const HWND window = s.window; LoginState* state = &s;
+    std::thread([=] {
+        const ApiResult result = client.send_code(phone, "register");
+        post_ui(window, [state, result] {
+            if (result.ok) {
+                state->cooldown = 60; SetTimer(state->window, 2, 1000, nullptr);
+                set_text(state->send, L"重新获取(60s)");
+                set_message(*state, L"验证码已发送,5 分钟内有效", false);
+            } else {
+                EnableWindow(state->send, TRUE); set_message(*state, wide(result.message), true);
+            }
+        });
+    }).detach();
+}
+
+void on_auth_done(LoginState& s, const ApiResult& auth, const ApiResult& me, const std::string& token) {
+    s.busy = false; EnableWindow(s.submit, TRUE); layout_form(s);
+    if (!auth.ok) { set_message(s, wide(auth.message), true); return; }
+    const MemberInfo info = MemberClient::parse_info(me);
+    if (!info.valid) { set_message(s, L"登录成功,但读取会员信息失败:" + wide(me.message), true); return; }
+    s.client->set_token(token); *s.info = info; s.success = true; s.finished = true;
+    DestroyWindow(s.window);
+}
+
+void do_submit(LoginState& s) {
+    if (s.busy) return;
+    const bool reg = s.register_mode;
+    const std::string phone = text_utf8(s.phone), password = text_utf8(s.password), code = text_utf8(s.code), invite = text_utf8(s.invite);
+    if (!valid_phone(phone)) { set_message(s, L"请输入正确的 11 位手机号", true); SetFocus(s.phone); return; }
+    if (password.size() < 6) { set_message(s, L"密码至少 6 位", true); SetFocus(s.password); return; }
+    if (password.size() > 64) { set_message(s, L"密码最长 64 位", true); SetFocus(s.password); return; }
+    if (reg && code.size() != 6) { set_message(s, L"请输入 6 位短信验证码", true); SetFocus(s.code); return; }
+    s.busy = true; EnableWindow(s.submit, FALSE); set_message(s, L"", false); layout_form(s);
+    MemberClient client = *s.client; const HWND window = s.window; LoginState* state = &s;
+    std::thread([=]() mutable {
+        const ApiResult auth = reg ? client.register_user(phone, code, password, invite) : client.login(phone, password);
+        ApiResult me; std::string token;
+        if (auth.ok) { token = json_string(auth.data, "token"); client.set_token(token); me = client.me(); }
+        post_ui(window, [state, auth, me, token] { on_auth_done(*state, auth, me, token); });
+    }).detach();
+}
 
 LRESULT CALLBACK login_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     auto* state = reinterpret_cast<LoginState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -671,55 +1000,143 @@ LRESULT CALLBACK login_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state)); state->window = hwnd;
     }
     if (!state) return DefWindowProcW(hwnd, message, wp, lp);
-    if (message == WM_CTLCOLORSTATIC) { SetBkMode(reinterpret_cast<HDC>(wp), TRANSPARENT); return reinterpret_cast<LRESULT>(GetStockObject(HOLLOW_BRUSH)); }
-    if (message == WM_COMMAND && LOWORD(wp) == 3 && HIWORD(wp) == BN_CLICKED) {
-        if (text_utf8(state->user) == state->expected_user && text_utf8(state->password) == state->expected_password) {
-            state->success = true; state->finished = true; DestroyWindow(hwnd);
-        } else MessageBoxW(hwnd, L"用户名或密码错误。", L"登录失败", MB_OK | MB_ICONWARNING);
-        return 0;
+    switch (message) {
+    case WM_UI_CALL: run_ui_call(lp); return 0;
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wp); const HWND control = reinterpret_cast<HWND>(lp);
+        SetBkMode(dc, OPAQUE); SetBkColor(dc, kWhite);
+        if (control == state->message) SetTextColor(dc, state->message_error ? kNegative : kPositive);
+        else if (control == state->hint || control == state->subtitle) SetTextColor(dc, kMuted);
+        else SetTextColor(dc, kText);
+        return reinterpret_cast<LRESULT>(state->brush);
     }
-    if (message == WM_CLOSE) { state->finished = true; DestroyWindow(hwnd); return 0; }
+    case WM_DRAWITEM: {
+        const auto* d = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        const bool disabled = (d->itemState & ODS_DISABLED) != 0, pressed = (d->itemState & ODS_SELECTED) != 0;
+        wchar_t text[64]{}; GetWindowTextW(d->hwndItem, text, 64);
+        SetBkMode(d->hDC, TRANSPARENT);
+        if (d->CtlID == LID_TAB_LOGIN || d->CtlID == LID_TAB_REG) {
+            const bool selected = (d->CtlID == LID_TAB_REG) == state->register_mode;
+            FillRect(d->hDC, &d->rcItem, state->brush);
+            RECT line{d->rcItem.left, d->rcItem.bottom - (selected ? 3 : 1), d->rcItem.right, d->rcItem.bottom};
+            HBRUSH b = CreateSolidBrush(selected ? kPrimary : kBorder); FillRect(d->hDC, &line, b); DeleteObject(b);
+            SelectObject(d->hDC, state->tab_font); SetTextColor(d->hDC, selected ? kPrimary : kMuted);
+            RECT r = d->rcItem; DrawTextW(d->hDC, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            const bool solid = d->CtlID == LID_SUBMIT;
+            COLORREF fill = solid ? (pressed ? kPrimaryHover : kPrimary) : kPrimarySoft;
+            COLORREF color = solid ? kWhite : kPrimary;
+            if (disabled) { fill = RGB(231, 235, 240); color = RGB(150, 158, 169); }
+            FillRect(d->hDC, &d->rcItem, state->brush);
+            HBRUSH b = CreateSolidBrush(fill); HPEN p = CreatePen(PS_SOLID, 1, disabled ? RGB(218, 223, 230) : (solid ? kPrimary : kPrimarySoft));
+            HGDIOBJ ob = SelectObject(d->hDC, b), op = SelectObject(d->hDC, p);
+            RoundRect(d->hDC, d->rcItem.left, d->rcItem.top, d->rcItem.right, d->rcItem.bottom, 10, 10);
+            SelectObject(d->hDC, ob); SelectObject(d->hDC, op); DeleteObject(b); DeleteObject(p);
+            SelectObject(d->hDC, state->font); SetTextColor(d->hDC, color);
+            RECT r = d->rcItem; DrawTextW(d->hDC, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        return TRUE;
+    }
+    case WM_COMMAND:
+        if (HIWORD(wp) == BN_CLICKED) {
+            switch (LOWORD(wp)) {
+            case LID_TAB_LOGIN: set_login_mode(*state, false); return 0;
+            case LID_TAB_REG: set_login_mode(*state, true); return 0;
+            case LID_SUBMIT: do_submit(*state); return 0;
+            case LID_SEND: do_send_code(*state); return 0;
+            default: break;
+            }
+        }
+        break;
+    case WM_TIMER:
+        if (wp == 2) {
+            if (--state->cooldown <= 0) {
+                state->cooldown = 0; KillTimer(hwnd, 2); set_text(state->send, L"获取验证码"); EnableWindow(state->send, TRUE);
+            } else set_text(state->send, L"重新获取(" + std::to_wstring(state->cooldown) + L"s)");
+            return 0;
+        }
+        break;
+    case WM_CLOSE: state->finished = true; DestroyWindow(hwnd); return 0;
+    default: break;
+    }
     return DefWindowProcW(hwnd, message, wp, lp);
 }
 
-bool login(HINSTANCE instance) {
-    LoginState state; state.instance = instance; state.font = make_font(14); state.brush = CreateSolidBrush(kBackground);
-    state.expected_user = std::getenv("ARBITRAGE_USER") ? std::getenv("ARBITRAGE_USER") : "admin";
-    state.expected_password = std::getenv("ARBITRAGE_PASSWORD") ? std::getenv("ARBITRAGE_PASSWORD") : "admin123";
+bool login(HINSTANCE instance, MemberClient& client, MemberInfo& info) {
+    LoginState state; state.instance = instance; state.client = &client; state.info = &info;
+    state.font = make_font(14); state.tab_font = make_font(15, FW_SEMIBOLD); state.title_font = make_font(26, FW_SEMIBOLD); state.small_font = make_font(12);
+    state.brush = CreateSolidBrush(kWhite);
+    state.hero_state.big = make_font(40, FW_SEMIBOLD); state.hero_state.mid = make_font(16);
+    state.hero_state.small_font = make_font(12); state.hero_state.num = make_font(32, FW_SEMIBOLD);
+
     WNDCLASSW wc{}; wc.lpfnWndProc = login_proc; wc.hInstance = instance; wc.lpszClassName = L"ArbitrageTool.Login";
     wc.hbrBackground = state.brush; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassW(&wc);
-    state.window = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW, wc.lpszClassName, L"登录 - 套利回测工具",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 460, 320, nullptr, nullptr, instance, &state);
+    WNDCLASSW hero{}; hero.lpfnWndProc = hero_proc; hero.hInstance = instance; hero.lpszClassName = L"ArbitrageTool.Hero";
+    hero.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassW(&hero);
+
+    const DWORD style = WS_CAPTION | WS_SYSMENU; RECT frame{0, 0, 860, 540};
+    AdjustWindowRectEx(&frame, style, FALSE, WS_EX_APPWINDOW);
+    const int w = frame.right - frame.left, h = frame.bottom - frame.top;
+    state.window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"登录 - 套利回测工具", style,
+        (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h, nullptr, nullptr, instance, &state);
     if (!state.window) return false;
-    auto add = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
-        HWND child = CreateWindowExW(cls == std::wstring(L"EDIT") ? WS_EX_CLIENTEDGE : 0, cls, text, WS_CHILD | WS_VISIBLE | style,
-            x, y, w, h, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
-        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE); return child;
+
+    state.hero_state.started = GetTickCount();
+    state.hero = CreateWindowExW(0, hero.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 0, 0, 400, 540, state.window, nullptr, instance, &state.hero_state);
+
+    auto add = [&](const wchar_t* cls, const wchar_t* text, DWORD style_bits, int x, int y, int cw, int ch, int id, HFONT font) {
+        const bool edit = cls == std::wstring(L"EDIT");
+        HWND child = CreateWindowExW(edit ? WS_EX_CLIENTEDGE : 0, cls, text, WS_CHILD | WS_VISIBLE | style_bits,
+            x, y, cw, ch, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE); return child;
     };
-    add(L"STATIC", L"套利回测工具", SS_CENTER, 40, 24, 360, 30, 0);
-    add(L"STATIC", L"用户名", SS_CENTERIMAGE, 48, 82, 80, 34, 0);
-    state.user = add(L"EDIT", L"admin", ES_AUTOHSCROLL | WS_TABSTOP, 135, 82, 255, 34, 1);
-    add(L"STATIC", L"密码", SS_CENTERIMAGE, 48, 132, 80, 34, 0);
-    state.password = add(L"EDIT", L"", ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP, 135, 132, 255, 34, 2);
-    add(L"BUTTON", L"登录", BS_DEFPUSHBUTTON | WS_TABSTOP, 135, 188, 255, 40, 3);
-    add(L"STATIC", L"默认账户：admin / admin123", SS_CENTER, 48, 244, 342, 24, 0);
-    ShowWindow(state.window, SW_SHOWNORMAL); SetForegroundWindow(state.window); SetFocus(state.password);
-    MSG message{};
-    while (!state.finished && GetMessageW(&message, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(state.window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+    auto edit = [&](const wchar_t* cue, DWORD extra, int x, int y, int cw, int limit) {
+        HWND e = add(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | extra, x, y, cw, 38, 0, state.font);
+        SendMessageW(e, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+        SendMessageW(e, EM_SETLIMITTEXT, static_cast<WPARAM>(limit), 0);
+        SendMessageW(e, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(10, 10));
+        return e;
+    };
+    add(L"STATIC", L"欢迎使用", SS_LEFT, 450, 40, 360, 40, 0, state.title_font);
+    state.subtitle = add(L"STATIC", L"", SS_LEFT, 450, 86, 360, 22, 0, state.font);
+    state.tab_login = add(L"BUTTON", L"登录", BS_OWNERDRAW | WS_TABSTOP, 450, 124, 178, 38, LID_TAB_LOGIN, state.tab_font);
+    state.tab_reg = add(L"BUTTON", L"注册", BS_OWNERDRAW | WS_TABSTOP, 632, 124, 178, 38, LID_TAB_REG, state.tab_font);
+    state.phone = edit(L"手机号", 0, 450, 182, 360, 11);
+    state.password = edit(L"密码(至少 6 位)", ES_PASSWORD, 450, 232, 360, 64);
+    state.code = edit(L"短信验证码", 0, 450, 282, 228, 6);
+    state.send = add(L"BUTTON", L"获取验证码", BS_OWNERDRAW | WS_TABSTOP, 686, 282, 124, 38, LID_SEND, state.font);
+    state.invite = edit(L"邀请码(选填)", 0, 450, 332, 360, 8);
+    state.submit = add(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 450, 292, 360, 46, LID_SUBMIT, state.tab_font);
+    state.message = add(L"STATIC", L"", SS_LEFT, 450, 348, 360, 44, 0, state.font);
+    state.hint = add(L"STATIC", L"", SS_LEFT, 450, 480, 360, 40, 0, state.small_font);
+    layout_form(state);
+
+    ShowWindow(state.window, SW_SHOWNORMAL); SetForegroundWindow(state.window); SetFocus(state.phone);
+    MSG msg{};
+    while (!state.finished && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            (msg.hwnd == state.phone || msg.hwnd == state.password || msg.hwnd == state.code || msg.hwnd == state.invite)) {
+            do_submit(state); continue;
+        }
+        if (!IsDialogMessageW(state.window, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
-    DeleteObject(state.font); DeleteObject(state.brush);
+    for (HFONT f : {state.font, state.tab_font, state.title_font, state.small_font, state.hero_state.big, state.hero_state.mid, state.hero_state.small_font, state.hero_state.num})
+        if (f) DeleteObject(f);
+    DeleteObject(state.brush);
     return state.success;
 }
-}
+}  // namespace
 
 int run_win32_ui(void* instance, BacktestService& service) {
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_DATE_CLASSES | ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&controls);
     auto native_instance = static_cast<HINSTANCE>(instance);
+    MemberClient member; MemberInfo info;
 #ifndef ARBITRAGE_UI_PREVIEW
-    if (!login(native_instance)) return 0;
+    if (!login(native_instance, member, info)) return 0;
+#else
+    info.valid = true; info.remaining = 100; info.invite_code = "PREVIEW"; info.member_expires_at = static_cast<double>(std::time(nullptr)) + 365.0 * 86400;
 #endif
-    MainWindow window(native_instance, service);
+    MainWindow window(native_instance, service, member, info);
     return window.show();
 }

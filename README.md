@@ -34,3 +34,10 @@
 ```
 
 也可以用 Visual Studio 打开 `CMakeLists.txt`。当前环境的 CMake 生成器对 VS 18 的自动检测不稳定，`build.ps1` 直接调用 MSVC，交付构建以它为准。
+
+## 会员系统(新增)
+- `server/`:会员服务端(FastAPI + SQLite),含管理后台 `/admin`,说明见 `server/README.md`。
+- `src/member_client.*`:客户端联网层(WinHTTP);`win32_ui.cpp` 的登录/注册窗口、主界面会员状态栏、回测前预扣次数均已接入。
+- 服务器地址:默认 `http://www.futuretool.site`，正式版编译后可直接使用；环境变量 `ARBITRAGE_SERVER` 优先于默认地址，也可通过编译宏 `MEMBER_SERVER_URL` 修改默认值。地址不带 `/admin`，通过 Nginx 的 80 端口连接，无需添加 `:8000`。
+- 旧的 `admin/admin123` 本地登录已删除;`ARBITRAGE_UI_PREVIEW` 预览版仍跳过登录与计次。
+- 构建增加了 `/utf-8` 与 `advapi32`(读取机器 GUID 作设备标识)。

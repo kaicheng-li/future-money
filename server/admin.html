@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>会员管理后台</title>
+<style>
+:root{--p:#217cd8;--bg:#f4f7fb;--line:#dde4ee;--t:#243041;--m:#667488}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:14px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+header{background:#0b1b33;color:#fff;padding:14px 28px;display:flex;justify-content:space-between;align-items:center}
+header b{font-size:17px;letter-spacing:1px}main{max-width:1180px;margin:22px auto;padding:0 20px}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin-bottom:16px}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px}.stats div{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.stats b{display:block;font-size:24px;color:var(--p)}.stats span{color:var(--m);font-size:12px}
+input,select{padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit}
+button{padding:8px 14px;border:0;border-radius:8px;background:var(--p);color:#fff;cursor:pointer;font:inherit}button.g{background:#eef2f7;color:var(--t)}button.r{background:#d64545}
+button:hover{filter:brightness(.93)}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--m);font-weight:500;font-size:12px}tr.u{cursor:pointer}tr.u:hover{background:#f0f6fd}
+.tag{padding:2px 8px;border-radius:99px;font-size:12px;background:#e6f4ec;color:#1f8a4c}.tag.b{background:#fde9e9;color:#c93c3c}.tag.n{background:#eef2f7;color:var(--m)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+h3{margin:0 0 10px;font-size:15px}.muted{color:var(--m)}.login{max-width:340px;margin:12vh auto}.login input{width:100%;margin-bottom:10px}
+#toast{position:fixed;right:24px;bottom:24px;background:#243041;color:#fff;padding:10px 18px;border-radius:10px;opacity:0;transition:.3s}#toast.on{opacity:1}
+@media(max-width:800px){.stats{grid-template-columns:repeat(2,1fr)}.grid{grid-template-columns:1fr}}
+</style></head><body>
+<div id="app"></div><div id="toast"></div>
+<script>
+const $=s=>document.querySelector(s),fmt=t=>t?new Date(t*1000).toLocaleString('zh-CN',{hour12:false}):'—',day=t=>t?new Date(t*1000).toLocaleDateString('zh-CN'):'—';
+const SRC={purchase:'购买',invite_reward:'邀请奖励',trial:'试用',admin_grant:'管理员赠送'},RS={purchase:'购买',run:'回测消耗',refund:'失败退还',invite_reward:'邀请奖励',trial:'试用',admin_grant:'赠送',expire:'到期清零'};
+let token=sessionStorage.getItem('adm'),cur=null;
+function toast(m){const e=$('#toast');e.textContent=m;e.classList.add('on');setTimeout(()=>e.classList.remove('on'),2200)}
+async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:body?JSON.stringify(body):undefined});
+  const j=await r.json();if(r.status===401){sessionStorage.removeItem('adm');token=null;render();throw 0}if(!j.ok){toast(j.message||'操作失败');throw j}return j}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function render(){token?dash():loginView()}
+function loginView(){$('#app').innerHTML=`<div class="card login"><h3>管理员登录</h3><input id="ph" placeholder="手机号"><input id="pw" type="password" placeholder="密码"><button style="width:100%" onclick="doLogin()">登录</button></div>`}
+async function doLogin(){const r=await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:$('#ph').value,password:$('#pw').value,device_id:'admin-web'})});const j=await r.json();
+  if(!j.ok||j.role!=='admin'){return toast(j.ok?'该账号不是管理员':j.message)}token=j.token;sessionStorage.setItem('adm',token);render()}
+async function dash(){
+  $('#app').innerHTML=`<header><b>会员管理后台</b><button class="g" onclick="sessionStorage.removeItem('adm');token=null;render()">退出</button></header><main>
+  <div class="stats" id="st"></div><div class="card" style="margin-top:16px"><div class="row"><input id="q" placeholder="搜索手机号 / 邀请码" style="width:260px" onkeydown="if(event.key==='Enter')load()"><button onclick="load()">搜索</button></div>
+  <table><thead><tr><th>ID</th><th>手机号</th><th>身份</th><th>剩余次数</th><th>会员到期</th><th>邀请码</th><th>最近登录</th></tr></thead><tbody id="tb"></tbody></table></div><div id="detail"></div></main>`;
+  const s=await api('/admin/stats');$('#st').innerHTML=[['用户总数',s.users],['有效会员',s.members],['累计收入 ¥',s.revenue],['今日回测次数',s.runs_today],['24h 新增',s.new_today]].map(x=>`<div><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');load()}
+async function load(){const j=await api('/admin/users?q='+encodeURIComponent($('#q').value||''));
+  $('#tb').innerHTML=j.users.map(u=>`<tr class="u" onclick="open_(${u.id})"><td>${u.id}</td><td>${esc(u.phone)} ${u.status==='banned'?'<span class="tag b">已停用</span>':''}</td><td>${u.role==='admin'?'管理员':'用户'}</td><td><b>${u.remaining}</b></td><td>${u.member_expires_at?day(u.member_expires_at):'<span class="tag n">非会员</span>'}</td><td>${u.invite_code}</td><td>${fmt(u.last_login_at)}</td></tr>`).join('')||'<tr><td colspan=7 class="muted">无结果</td></tr>'}
+async function open_(id){cur=id;const u=await api('/admin/users/'+id);
+  $('#detail').innerHTML=`<div class="card"><h3>用户 ${esc(u.phone)} · 剩余 <span style="color:var(--p)">${u.remaining}</span> 次 ${u.is_member?'· 会员至 '+day(u.member_expires_at):'· 非会员'}</h3>
+  <div class="muted">邀请码 ${u.invite_code} · 已邀请 ${u.invited_count} 人 / 已奖励 ${u.reward_count} 人 · 设备 ${u.devices.length} 台</div>
+  <div class="grid" style="margin-top:14px"><div><h3>💰 人工收费确认</h3><div class="muted">收到用户转账后点击:+${u.plan_quota} 次,有效期重置为今天起 1 年,旧次数并入</div>
+   <div class="row"><input id="amt" type="number" value="${u.price}" style="width:100px"><input id="note" placeholder="备注(转账方式/流水号)" style="flex:1"><button onclick="pay()">确认收款并开通</button></div></div>
+  <div><h3>🎁 赠送试用 / 次数</h3><div class="row"><input id="gq" type="number" value="5" style="width:70px"> 次 <input id="gd" type="number" value="7" style="width:70px"> 天
+   <select id="gs"><option value="trial">试用</option><option value="admin_grant">赠送</option></select><input id="gr" placeholder="原因" style="flex:1;min-width:90px"><button onclick="grant()">发放</button></div></div></div>
+  <div class="row"><button class="g" onclick="resetDev()">重置设备</button>${u.role==='admin'?'':u.status==='banned'?'<button onclick="setSt(\'active\')">解除停用</button>':'<button class="r" onclick="setSt(\'banned\')">停用账号</button>'}</div></div>
+  <div class="grid"><div class="card"><h3>有效额度包</h3><table><tr><th>来源</th><th>剩余</th><th>到期</th></tr>${u.grants.map(g=>`<tr><td>${SRC[g.source]}</td><td>${g.remaining}</td><td>${day(g.expires_at)}</td></tr>`).join('')||'<tr><td class=muted colspan=3>无</td></tr>'}</table>
+   <h3 style="margin-top:14px">收费记录</h3><table><tr><th>时间</th><th>金额</th><th>备注</th></tr>${u.payments.map(p=>`<tr><td>${fmt(p.created_at)}</td><td>¥${p.amount}</td><td>${esc(p.note)}</td></tr>`).join('')||'<tr><td class=muted colspan=3>无</td></tr>'}</table>
+   <h3 style="margin-top:14px">邀请记录</h3><table><tr><th>被邀请人</th><th>奖励</th></tr>${u.invites.map(i=>`<tr><td>${esc(i.invitee_phone)}</td><td>${i.rewarded?'✓ +'+u.reward_per_invite:'未奖励('+esc(i.skip_reason)+')'}</td></tr>`).join('')||'<tr><td class=muted colspan=2>无</td></tr>'}</table></div>
+  <div class="card"><h3>额度流水(最近 50 条)</h3><table><tr><th>时间</th><th>变动</th><th>原因</th></tr>${u.ledger.map(l=>`<tr><td>${fmt(l.created_at)}</td><td style="color:${l.delta>0?'#1f8a4c':'#c93c3c'}">${l.delta>0?'+':''}${l.delta}</td><td>${RS[l.reason]||l.reason}</td></tr>`).join('')}</table></div></div>`;
+  $('#detail').scrollIntoView({behavior:'smooth'})}
+async function pay(){if(!confirm('确认已收到款项并开通?'))return;await api(`/admin/users/${cur}/payment`,{amount:+$('#amt').value,note:$('#note').value});toast('已开通');open_(cur);load()}
+async function grant(){await api(`/admin/users/${cur}/grant`,{quota:+$('#gq').value,days:+$('#gd').value,source:$('#gs').value,reason:$('#gr').value});toast('已发放');open_(cur);load()}
+async function setSt(s){await api(`/admin/users/${cur}/status`,{status:s});toast('已更新');open_(cur);load()}
+async function resetDev(){await api(`/admin/users/${cur}/reset_devices`,{});toast('设备已重置');open_(cur)}
+render();
+</script></body></html>
