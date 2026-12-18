@@ -15,11 +15,12 @@ add_executable(ArbitrageTool WIN32
     src/data.cpp
     src/strategy.cpp
     src/json.cpp
+    src/member_client.cpp
 )
 
 target_compile_definitions(ArbitrageTool PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(ArbitrageTool PRIVATE winhttp comctl32 shlwapi user32 gdi32 ole32 shell32 uxtheme)
+target_link_libraries(ArbitrageTool PRIVATE winhttp comctl32 shlwapi user32 gdi32 ole32 shell32 uxtheme advapi32)
 
 if (MSVC)
-    target_compile_options(ArbitrageTool PRIVATE /W4 /permissive-)
+    target_compile_options(ArbitrageTool PRIVATE /W4 /permissive- /utf-8)
 endif()

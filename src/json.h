@@ -26,6 +26,8 @@ public:
     bool is_object() const { return std::holds_alternative<object>(data_); }
     bool is_string() const { return std::holds_alternative<std::string>(data_); }
     bool is_number() const { return std::holds_alternative<double>(data_); }
+    bool is_bool() const { return std::holds_alternative<bool>(data_); }
+    bool as_bool() const { return std::get<bool>(data_); }
     const array& as_array() const { return std::get<array>(data_); }
     const object& as_object() const { return std::get<object>(data_); }
     const std::string& as_string() const { return std::get<std::string>(data_); }

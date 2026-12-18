@@ -17,3 +17,7 @@ build/
 *.exe
 *.dll
 *.lib
+
+# server
+server/member.db*
+server/__pycache__/
