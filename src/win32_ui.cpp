@@ -2,6 +2,7 @@
 
 #include "backtest_service.h"
 #include "member_client.h"
+#include "strategy_parameters.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -39,10 +40,13 @@ constexpr COLORREF kPrimarySoft = RGB(226, 239, 251);
 constexpr COLORREF kPositive = RGB(35, 139, 85);
 constexpr COLORREF kNegative = RGB(201, 64, 64);
 constexpr COLORREF kGrid = RGB(229, 234, 241);
+constexpr COLORREF kTile = RGB(247, 249, 252);
 
 enum : int {
-    ID_MODE_BOLL = 100, ID_MODE_MACD, ID_MAIN, ID_CONTRACT, ID_BUFFER,
+    ID_MAIN = 100, ID_CONTRACT, ID_BUFFER,
     ID_START, ID_END, ID_EXCHANGE, ID_RUN, ID_EXPORT, ID_LOG, ID_PROGRESS, ID_COPY, ID_RENEW,
+    ID_PARAMETER_2, ID_PARAMETER_3, ID_PARAMETER_4,
+    ID_STRATEGY_FIRST = 200,  // 200..207 对应 StrategyMode 的 8 个取值
     WM_BACKTEST_RESULT = WM_APP + 1
 };
 
@@ -268,12 +272,14 @@ public:
         : instance_(instance), service_(service), member_(member), info_(std::move(info)), chart_(instance), body_font_(make_font(14)),
           small_font_(make_font(12)), title_font_(make_font(22, FW_SEMIBOLD)),
           section_font_(make_font(15, FW_SEMIBOLD)), value_font_(make_font(20, FW_SEMIBOLD)),
-          background_brush_(CreateSolidBrush(kBackground)), edit_brush_(CreateSolidBrush(kCard)) {}
+          background_brush_(CreateSolidBrush(kBackground)), edit_brush_(CreateSolidBrush(kCard)),
+          tile_brush_(CreateSolidBrush(kTile)) {}
 
     ~MainWindow() {
         for (auto font : {body_font_, small_font_, title_font_, section_font_, value_font_}) if (font) DeleteObject(font);
         if (background_brush_) DeleteObject(background_brush_);
         if (edit_brush_) DeleteObject(edit_brush_);
+        if (tile_brush_) DeleteObject(tile_brush_);
     }
 
     int show() {
@@ -307,21 +313,31 @@ private:
     MemberInfo info_;
     HWND hwnd_{};
     HWND title_{};
-    HWND strategy_label_{}, main_label_{}, contract_label_{}, buffer_label_{}, exchange_label_{}, start_label_{}, end_label_{};
+    HWND main_label_{}, contract_label_{}, buffer_label_{}, exchange_label_{}, start_label_{}, end_label_{};
     HWND main_{}, contract_{}, buffer_{}, exchange_{}, start_{}, end_{};
-    HWND boll_{}, macd_{}, run_{}, export_{}, log_{}, status_{}, progress_{};
+    std::array<HWND, 8> strategy_buttons_{};
+    HWND description_{};
+    HWND run_{}, export_{}, log_{}, status_{}, progress_{};
     HWND member_label_{}, copy_{}, renew_{};
     HWND kpi_heading_{}, log_heading_{};
+    std::array<RECT, 4> kpi_tiles_{};
+    RECT log_frame_{}, chart_frame_{};
+    int strategy_group_split_ = 0;
     std::array<HWND, 4> kpi_names_{};
     std::array<HWND, 4> kpi_values_{};
     ChartView chart_;
     StrategyMode mode_ = StrategyMode::Bollinger;
+    std::array<std::array<std::wstring, 4>, 8> parameter_values_{};
+    std::array<bool, 8> parameters_seen_{};
+    std::array<HWND, 3> parameter_labels_{};
+    std::array<HWND, 3> parameter_edits_{};
     std::unique_ptr<BacktestRun> last_;
     bool running_ = false;
     std::chrono::steady_clock::time_point started_at_{};
     HFONT body_font_{}, small_font_{}, title_font_{}, section_font_{}, value_font_{};
     HBRUSH background_brush_{}, edit_brush_{};
     RECT config_card_{}, result_card_{};
+    HBRUSH tile_brush_{};
 
     static LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -346,28 +362,36 @@ private:
         return result;
     }
 
+    static constexpr std::array<const wchar_t*, 8> kStrategyNames{
+        L"BOLL", L"MACD", L"双均线", L"布林均值回归", L"海龟交易法", L"菲阿里四价", L"Dual Thrust", L"R-Breaker"};
+
     void create_controls() {
         title_ = label(L"套利回测工具", title_font_, SS_LEFT | SS_CENTERIMAGE);
-        member_label_ = label(L"", body_font_, SS_RIGHT | SS_CENTERIMAGE);
+        member_label_ = label(L"", small_font_, SS_RIGHT | SS_CENTERIMAGE);
         copy_ = control(L"BUTTON", L"复制邀请码", BS_OWNERDRAW | WS_TABSTOP, ID_COPY);
         renew_ = control(L"BUTTON", L"购买 / 续费", BS_OWNERDRAW | WS_TABSTOP, ID_RENEW);
-        strategy_label_ = label(L"策略");
-        main_label_ = label(L"主连代码");
-        contract_label_ = label(L"期货代码");
-        buffer_label_ = label(L"滑点缓冲");
-        exchange_label_ = label(L"交易所");
-        start_label_ = label(L"开始日期");
-        end_label_ = label(L"结束日期");
 
-        boll_ = control(L"BUTTON", L"BOLL", BS_OWNERDRAW | WS_TABSTOP, ID_MODE_BOLL);
-        macd_ = control(L"BUTTON", L"MACD", BS_OWNERDRAW | WS_TABSTOP, ID_MODE_MACD);
-        main_ = control(L"EDIT", L"RB.SHFE", ES_AUTOHSCROLL | WS_TABSTOP, ID_MAIN, WS_EX_CLIENTEDGE);
-        contract_ = control(L"EDIT", L"I.DCE", ES_AUTOHSCROLL | WS_TABSTOP, ID_CONTRACT, WS_EX_CLIENTEDGE);
-        buffer_ = control(L"EDIT", L"0", ES_AUTOHSCROLL | WS_TABSTOP, ID_BUFFER, WS_EX_CLIENTEDGE);
+        for (size_t i = 0; i < strategy_buttons_.size(); ++i)
+            strategy_buttons_[i] = control(L"BUTTON", kStrategyNames[i], BS_OWNERDRAW | WS_TABSTOP,
+                ID_STRATEGY_FIRST + static_cast<int>(i));
+
+        main_label_ = label(L"品种代码", small_font_);
+        contract_label_ = label(L"期货代码", small_font_);
+        exchange_label_ = label(L"交易所（Tushare 备用）", small_font_);
+        start_label_ = label(L"开始日期", small_font_);
+        end_label_ = label(L"结束日期", small_font_);
+        buffer_label_ = label(L"BOLL指标", small_font_);
+
+        main_ = control(L"EDIT", L"RB", ES_AUTOHSCROLL | WS_TABSTOP, ID_MAIN, WS_EX_CLIENTEDGE);
+        contract_ = control(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, ID_CONTRACT, WS_EX_CLIENTEDGE);
         exchange_ = control(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, ID_EXCHANGE);
         for (const wchar_t* name : {L"郑商所", L"上期所", L"大商所", L"中金所", L"上期能源", L"广期所"})
             SendMessageW(exchange_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
         SendMessageW(exchange_, CB_SETCURSEL, 1, 0);
+        SendMessageW(exchange_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 24);
+
+        SendMessageW(main_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"如 RB"));
+        SendMessageW(contract_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"如 2601，留空 = 主连"));
 
         start_ = control(DATETIMEPICK_CLASSW, L"", DTS_SHORTDATEFORMAT | WS_TABSTOP, ID_START);
         end_ = control(DATETIMEPICK_CLASSW, L"", DTS_SHORTDATEFORMAT | WS_TABSTOP, ID_END);
@@ -378,29 +402,40 @@ private:
         SendMessageW(start_, DTM_SETSYSTEMTIME, GDT_VALID, reinterpret_cast<LPARAM>(&start_time));
         SendMessageW(end_, DTM_SETSYSTEMTIME, GDT_VALID, reinterpret_cast<LPARAM>(&end_time));
 
-        run_ = control(L"BUTTON", L"▶  开始回测", BS_OWNERDRAW | WS_TABSTOP, ID_RUN);
+        buffer_ = control(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, ID_BUFFER, WS_EX_CLIENTEDGE);
+        for (size_t i = 0; i < parameter_edits_.size(); ++i) {
+            parameter_labels_[i] = label(L"", small_font_);
+            parameter_edits_[i] = control(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP,
+                ID_PARAMETER_2 + static_cast<int>(i), WS_EX_CLIENTEDGE);
+        }
+        description_ = label(L"", small_font_, SS_LEFT);
+
+        run_ = control(L"BUTTON", L"开始回测", BS_OWNERDRAW | WS_TABSTOP, ID_RUN);
+        SendMessageW(run_, WM_SETFONT, reinterpret_cast<WPARAM>(section_font_), TRUE);
+
+        kpi_heading_ = label(L"回测结果", section_font_);
         export_ = control(L"BUTTON", L"导出 CSV", BS_OWNERDRAW | WS_TABSTOP, ID_EXPORT);
         EnableWindow(export_, FALSE);
-
-        kpi_heading_ = label(L"回测指标摘要", section_font_);
-        log_heading_ = label(L"详细回测日志", section_font_);
         const std::array<const wchar_t*, 4> names{L"累计盈亏", L"成交次数", L"胜率", L"最大回撤"};
         for (std::size_t i = 0; i < names.size(); ++i) {
             kpi_names_[i] = label(names[i], small_font_);
-            kpi_values_[i] = label(L"--", value_font_, SS_RIGHT | SS_CENTERIMAGE);
+            kpi_values_[i] = label(L"--", value_font_, SS_LEFT | SS_CENTERIMAGE);
         }
 
         chart_.create(hwnd_);
-        log_ = control(L"EDIT", L"等待回测任务...", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, ID_LOG, WS_EX_CLIENTEDGE);
+        log_heading_ = label(L"交易明细", small_font_);
+        log_ = control(L"EDIT", L"等待回测任务...", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, ID_LOG);
         SendMessageW(log_, WM_SETFONT, reinterpret_cast<WPARAM>(small_font_), TRUE);
-        status_ = label(L"就绪。主连代码非空时使用 AkShare；留空时使用 Tushare。", small_font_);
+        status_ = label(L"就绪。行情优先 akshare(新浪)，没有时用 Tushare。", small_font_);
         progress_ = control(PROGRESS_CLASSW, L"", PBS_MARQUEE, ID_PROGRESS);
         ShowWindow(progress_, SW_HIDE);
 
-        for (HWND item : {main_, contract_, buffer_, exchange_, start_, end_, log_}) SetWindowTheme(item, L"Explorer", nullptr);
-        SendMessageW(main_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
-        SendMessageW(contract_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
-        SendMessageW(buffer_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+        std::vector<HWND> edits{main_, contract_, buffer_, exchange_, start_, end_, log_};
+        edits.insert(edits.end(), parameter_edits_.begin(), parameter_edits_.end());
+        for (HWND item : edits) SetWindowTheme(item, L"Explorer", nullptr);
+        for (HWND item : {main_, contract_, buffer_, parameter_edits_[0], parameter_edits_[1], parameter_edits_[2]})
+            SendMessageW(item, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+        SendMessageW(log_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(4, 4));
         set_mode(StrategyMode::Bollinger);
         update_member_bar();
     }
@@ -409,69 +444,103 @@ private:
         SetWindowPos(control_hwnd, nullptr, x, y, std::max(1, width), std::max(1, height), SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
+    int text_width(HFONT font, const wchar_t* text) const {
+        HDC dc = GetDC(hwnd_);
+        const auto old = SelectObject(dc, font);
+        SIZE size{};
+        GetTextExtentPoint32W(dc, text, static_cast<int>(std::wcslen(text)), &size);
+        SelectObject(dc, old);
+        ReleaseDC(hwnd_, dc);
+        return size.cx;
+    }
+
+    // 布局:顶栏 → 配置卡片(策略 / 行情 / 参数三行) → 结果卡片(指标 → 曲线 + 交易明细) → 状态栏
     void layout(int width, int height) {
         const int margin = 24;
-        const int content_width = std::max(760, width - margin * 2);
-        move(title_, margin, 12, std::min(200, content_width), 42);
         const int right_edge = width - margin;
-        move(renew_, right_edge - 110, 16, 110, 34);
-        move(copy_, right_edge - 224, 16, 104, 34);
-        move(member_label_, margin + 210, 12, std::max(100, right_edge - 234 - (margin + 210)), 42);
+        move(title_, margin, 14, 200, 36);
+        move(renew_, right_edge - 104, 16, 104, 32);
+        move(copy_, right_edge - 214, 16, 100, 32);
+        move(member_label_, margin + 210, 14, std::max(100, right_edge - 230 - (margin + 210)), 36);
 
-        config_card_ = RECT{margin, 66, width - margin, 314};
-        result_card_ = RECT{margin, 330, width - margin, std::max(540, height - 54)};
+        config_card_ = RECT{margin, 62, width - margin, 298};
+        const int left = config_card_.left + 20;
+        const int right = config_card_.right - 20;
 
-        const int inner_left = margin + 18;
-        const int inner_right = width - margin - 18;
-        const int label_width = 86;
-        const int gap = 24;
-        const int action_width = 150;
-        const int fields_right = inner_right - action_width - 22;
-        const int field_area = fields_right - inner_left;
-        const int column_width = (field_area - gap) / 2;
-        const int edit_width = column_width - label_width - 10;
-        const int left_x = inner_left;
-        const int right_x = inner_left + column_width + gap;
-
-        move(strategy_label_, left_x, 98, label_width, 34);
-        move(boll_, left_x + label_width + 10, 98, 108, 36);
-        move(macd_, left_x + label_width + 128, 98, 108, 36);
-        move(run_, fields_right + 22, 104, action_width, 46);
-        move(export_, fields_right + 22, 160, action_width, 38);
-
-        auto field_row = [&](HWND left_label, HWND left_field, HWND right_label, HWND right_field, int y) {
-            move(left_label, left_x, y, label_width, 34);
-            move(left_field, left_x + label_width + 10, y, edit_width, 34);
-            move(right_label, right_x, y, label_width, 34);
-            move(right_field, right_x + label_width + 10, y, edit_width, 34);
-        };
-        field_row(main_label_, main_, contract_label_, contract_, 152);
-        field_row(buffer_label_, buffer_, exchange_label_, exchange_, 198);
-        field_row(start_label_, start_, end_label_, end_, 244);
-
-        const int result_left = margin + 18;
-        const int result_right = width - margin - 18;
-        const int top = 378;
-        const int kpi_width = 232;
-        const int chart_left = result_left + kpi_width + 18;
-        const int chart_width = result_right - chart_left;
-        const int chart_height = std::clamp((height - top - 170) / 2 + 110, 210, 290);
-
-        move(kpi_heading_, result_left, 346, kpi_width, 28);
-        for (int i = 0; i < 4; ++i) {
-            const int y = top + i * 54;
-            move(kpi_names_[static_cast<std::size_t>(i)], result_left + 12, y, 90, 42);
-            move(kpi_values_[static_cast<std::size_t>(i)], result_left + 102, y, kpi_width - 114, 42);
+        // 第 1 行:策略分段按钮,原版与扩展两组
+        int x = left;
+        for (size_t i = 0; i < strategy_buttons_.size(); ++i) {
+            if (i == 2) { strategy_group_split_ = x + 8; x += 17; }
+            const int w = text_width(body_font_, kStrategyNames[i]) + 26;
+            move(strategy_buttons_[i], x, 100, w, 34);
+            x += w + 8;
         }
-        move(chart_.hwnd(), chart_left, 346, chart_width, chart_height + 32);
-        ShowWindow(chart_.hwnd(), SW_SHOW);
 
-        const int log_top = top + chart_height + 38;
-        move(log_heading_, result_left, log_top - 30, result_right - result_left, 26);
-        move(log_, result_left, log_top, result_right - result_left, std::max(72, height - 60 - log_top));
-        move(status_, margin + 12, height - 42, std::max(200, width - margin * 2 - 250), 26);
-        move(progress_, width - margin - 210, height - 38, 190, 18);
+        // 第 2、3 行:五列网格,标签在上、输入框在下
+        const int gap = 14;
+        const int column = (right - left - gap * 4) / 5;
+        const auto column_x = [&](int index) { return left + index * (column + gap); };
+        const auto field = [&](HWND label_hwnd, HWND input, int index, int y) {
+            move(label_hwnd, column_x(index), y, column, 20);
+            move(input, column_x(index), y + 22, column, input == exchange_ ? 240 : 30);
+        };
+        field(main_label_, main_, 0, 158);
+        field(contract_label_, contract_, 1, 158);
+        field(exchange_label_, exchange_, 2, 158);
+        field(start_label_, start_, 3, 158);
+        field(end_label_, end_, 4, 158);
+
+        const auto fields = parameter_fields(mode_);
+        const std::array<HWND, 4> labels{buffer_label_, parameter_labels_[0], parameter_labels_[1], parameter_labels_[2]};
+        const std::array<HWND, 4> inputs{buffer_, parameter_edits_[0], parameter_edits_[1], parameter_edits_[2]};
+        int used = 0;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            if (!fields[i].label) continue;
+            field(labels[i], inputs[i], used++, 230);
+        }
+        if (used < 4) {
+            ShowWindow(description_, SW_SHOW);
+            move(description_, column_x(used), 252, column_x(4) - gap - column_x(used), 34);
+        } else ShowWindow(description_, SW_HIDE);
+        move(run_, column_x(4), 250, column, 34);
+
+        // 结果卡片
+        result_card_ = RECT{margin, 312, width - margin, std::max(560, height - 52)};
+        const int rl = result_card_.left + 20, rr = result_card_.right - 20;
+        move(kpi_heading_, rl, 326, 200, 28);
+        move(export_, rr - 104, 324, 104, 30);
+        const int tile_gap = 12;
+        const int tile_width = (rr - rl - tile_gap * 3) / 4;
+        for (int i = 0; i < 4; ++i) {
+            const int tx = rl + i * (tile_width + tile_gap);
+            kpi_tiles_[static_cast<size_t>(i)] = RECT{tx, 364, tx + tile_width, 432};
+            move(kpi_names_[static_cast<size_t>(i)], tx + 16, 372, tile_width - 32, 20);
+            move(kpi_values_[static_cast<size_t>(i)], tx + 16, 394, tile_width - 32, 30);
+        }
+
+        const int body_top = 448, body_bottom = result_card_.bottom - 16;
+        const int log_width = std::clamp((rr - rl) * 2 / 5, 280, 420);
+        const int chart_right = rr - log_width - 16;
+        chart_frame_ = RECT{rl, body_top, chart_right, body_bottom};
+        move(chart_.hwnd(), rl + 6, body_top + 6, chart_right - rl - 12, body_bottom - body_top - 12);
+        ShowWindow(chart_.hwnd(), SW_SHOW);
+        log_frame_ = RECT{chart_right + 16, body_top, rr, body_bottom};
+        move(log_heading_, log_frame_.left + 22, body_top + 16, log_width - 44, 24);
+        move(log_, log_frame_.left + 16, body_top + 46, log_width - 24, body_bottom - body_top - 56);
+
+        move(status_, margin + 4, height - 38, std::max(200, width - margin * 2 - 230), 24);
+        move(progress_, width - margin - 200, height - 34, 200, 16);
         RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+
+    void frame(HDC dc, const RECT& rect, COLORREF fill, COLORREF border, int radius) {
+        auto brush = CreateSolidBrush(fill);
+        auto pen = CreatePen(PS_SOLID, 1, border);
+        const auto old_brush = SelectObject(dc, brush);
+        const auto old_pen = SelectObject(dc, pen);
+        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+        SelectObject(dc, old_pen); SelectObject(dc, old_brush);
+        DeleteObject(pen); DeleteObject(brush);
     }
 
     void draw_background(HDC dc) {
@@ -480,54 +549,99 @@ private:
         rounded_card(dc, config_card_);
         rounded_card(dc, result_card_);
 
-        const auto old_font = SelectObject(dc, section_font_);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, kText);
-        RECT config_title{config_card_.left + 16, config_card_.top + 8, config_card_.right - 16, config_card_.top + 34};
-        DrawTextW(dc, L"配置面板", -1, &config_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        const auto old_font = SelectObject(dc, small_font_);
+        SetTextColor(dc, kMuted);
+        const int left = config_card_.left + 20;
+        RECT original{left, 76, strategy_group_split_, 96};
+        DrawTextW(dc, L"原版策略", -1, &original, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT extended{strategy_group_split_ + 9, 76, config_card_.right - 20, 96};
+        DrawTextW(dc, L"扩展策略", -1, &extended, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         auto separator = CreatePen(PS_SOLID, 1, kBorder);
         const auto old_pen = SelectObject(dc, separator);
-        MoveToEx(dc, 24, client.bottom - 49, nullptr); LineTo(dc, client.right - 24, client.bottom - 49);
+        MoveToEx(dc, strategy_group_split_, 102, nullptr); LineTo(dc, strategy_group_split_, 132);
+        MoveToEx(dc, left, 148, nullptr); LineTo(dc, config_card_.right - 20, 148);
+        MoveToEx(dc, left, 220, nullptr); LineTo(dc, config_card_.right - 20, 220);
+        MoveToEx(dc, 24, client.bottom - 46, nullptr); LineTo(dc, client.right - 24, client.bottom - 46);
         SelectObject(dc, old_pen); DeleteObject(separator);
+
+        for (const auto& tile : kpi_tiles_) frame(dc, tile, kTile, kTile, 10);
+        frame(dc, chart_frame_, kCard, kBorder, 10);
+        frame(dc, log_frame_, kCard, kBorder, 10);
         SelectObject(dc, old_font);
     }
 
     void draw_button(const DRAWITEMSTRUCT& item) {
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
         const bool disabled = (item.itemState & ODS_DISABLED) != 0;
-        const bool selected = (item.CtlID == ID_MODE_BOLL && mode_ == StrategyMode::Bollinger) ||
-                              (item.CtlID == ID_MODE_MACD && mode_ == StrategyMode::Macd);
+        const bool focused = (item.itemState & ODS_FOCUS) != 0;
+        const bool strategy = item.CtlID >= ID_STRATEGY_FIRST && item.CtlID < ID_STRATEGY_FIRST + 8;
+        const bool selected = strategy && static_cast<int>(item.CtlID) - ID_STRATEGY_FIRST == static_cast<int>(mode_);
         const bool primary = item.CtlID == ID_RUN || item.CtlID == ID_RENEW || selected;
-        COLORREF fill_color = primary ? kPrimary : RGB(242, 245, 248);
+        const bool on_window = item.CtlID == ID_COPY || item.CtlID == ID_RENEW;
+
+        // 圆角外侧先铺父窗口底色,避免出现灰色直角
+        auto under = CreateSolidBrush(on_window ? kBackground : kCard);
+        FillRect(item.hDC, &item.rcItem, under);
+        DeleteObject(under);
+
+        COLORREF fill_color = primary ? kPrimary : kCard;
         COLORREF border_color = primary ? kPrimary : kBorder;
         COLORREF text_color = primary ? RGB(255, 255, 255) : kText;
-        if (pressed && primary) fill_color = kPrimaryHover;
-        if (disabled) { fill_color = RGB(231, 235, 240); text_color = RGB(150, 158, 169); border_color = RGB(218, 223, 230); }
-
-        auto brush = CreateSolidBrush(fill_color);
-        auto pen = CreatePen(PS_SOLID, 1, border_color);
-        const auto old_brush = SelectObject(item.hDC, brush);
-        const auto old_pen = SelectObject(item.hDC, pen);
-        RoundRect(item.hDC, item.rcItem.left, item.rcItem.top, item.rcItem.right, item.rcItem.bottom, 8, 8);
-        SelectObject(item.hDC, old_pen); SelectObject(item.hDC, old_brush);
-        DeleteObject(pen); DeleteObject(brush);
+        if (strategy && !selected) { fill_color = kCard; text_color = kText; }
+        if (pressed) fill_color = primary ? kPrimaryHover : kPrimarySoft;
+        if (!primary && focused) border_color = kPrimary;
+        if (disabled) { fill_color = RGB(240, 242, 245); text_color = RGB(160, 167, 177); border_color = RGB(226, 230, 235); }
+        frame(item.hDC, item.rcItem, fill_color, border_color, strategy ? 34 : 10);
 
         wchar_t text[128]{}; GetWindowTextW(item.hwndItem, text, 128);
         SetBkMode(item.hDC, TRANSPARENT); SetTextColor(item.hDC, text_color);
-        const auto old_font = SelectObject(item.hDC, body_font_);
+        const auto old_font = SelectObject(item.hDC, item.CtlID == ID_RUN ? section_font_ : body_font_);
         RECT text_rect = item.rcItem;
         DrawTextW(item.hDC, text, -1, &text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(item.hDC, old_font);
     }
 
     void set_mode(StrategyMode mode) {
+        auto& prior = parameter_values_[static_cast<size_t>(mode_)];
+        if (parameters_seen_[static_cast<size_t>(mode_)]) {
+            prior[0] = wide(text_utf8(buffer_));
+            for (size_t i = 0; i < parameter_edits_.size(); ++i) prior[i + 1] = wide(text_utf8(parameter_edits_[i]));
+        }
         mode_ = mode;
-        InvalidateRect(boll_, nullptr, TRUE);
-        InvalidateRect(macd_, nullptr, TRUE);
-        set_text(status_, mode == StrategyMode::Bollinger
-            ? L"BOLL：26 日均线 + 2 倍标准差；滑点缓冲会应用到成交价格。"
-            : L"MACD：12/26 EMA + 9 DEA；滑点缓冲会应用到成交价格。");
+        const auto fields = parameter_fields(mode);
+        auto& values = parameter_values_[static_cast<size_t>(mode)];
+        if (!parameters_seen_[static_cast<size_t>(mode)]) {
+            for (size_t i = 0; i < fields.size(); ++i) values[i] = fields[i].initial;
+            parameters_seen_[static_cast<size_t>(mode)] = true;
+        }
+        set_text(buffer_, values[0]);
+        set_text(buffer_label_, fields[0].label);
+        for (size_t i = 0; i < parameter_edits_.size(); ++i) {
+            const auto& field = fields[i + 1];
+            set_text(parameter_labels_[i], field.label ? field.label : L"");
+            set_text(parameter_edits_[i], values[i + 1]);
+            ShowWindow(parameter_labels_[i], field.label ? SW_SHOW : SW_HIDE);
+            ShowWindow(parameter_edits_[i], field.label ? SW_SHOW : SW_HIDE);
+        }
+        for (HWND button : strategy_buttons_) InvalidateRect(button, nullptr, TRUE);
+        const wchar_t* description = L"";
+        switch (mode) {
+        case StrategyMode::Bollinger: description = L"BOLL：26 日布林带，按 BOLL.py 计算。指标留空为基础策略；填比例(如 0.02)则开仓后顺势再走该比例补一手。"; break;
+        case StrategyMode::Macd: description = L"MACD：12 / 26 / 9，按 MACD.py 计算。指标留空为基础策略；填比例(如 0.02)则开仓后顺势再走该比例补一手。"; break;
+        case StrategyMode::DualMovingAverage: description = L"快线上穿慢线做多、下穿做空；日线信号，次日开盘成交。"; break;
+        case StrategyMode::BollingerReversion: description = L"跌破下轨做多、突破上轨做空，回到中轨平仓。"; break;
+        case StrategyMode::Turtle: description = L"突破入场周期高低点入场，反向突破离场周期平仓。"; break;
+        case StrategyMode::Fieri: description = L"突破昨日高低点入场，日盘收盘平仓。"; break;
+        case StrategyMode::DualThrust: description = L"区间基于昨日行情。"; break;
+        case StrategyMode::RBreaker: description = L"固定 5 分钟 K 线。"; break;
+        }
+        set_text(description_, description);
+        set_text(status_, description);
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        layout(client.right, client.bottom);
     }
 
     std::string date_value(HWND picker) const {
@@ -543,7 +657,14 @@ private:
         result.mode = mode_;
         result.main_code = text_utf8(main_);
         result.contract_code = text_utf8(contract_);
-        result.buffer = text_utf8(buffer_);
+        const bool legacy = mode_ == StrategyMode::Bollinger || mode_ == StrategyMode::Macd;
+        if (legacy) result.buffer = text_utf8(buffer_);
+        else {
+            std::array<std::string, 4> values;
+            values[0] = text_utf8(buffer_);
+            for (size_t i = 0; i < parameter_edits_.size(); ++i) values[i + 1] = text_utf8(parameter_edits_[i]);
+            result.parameters = parse_strategy_parameters(mode_, values);
+        }
         result.start_date = date_value(start_);
         result.end_date = date_value(end_);
         result.exchange = text_utf8(exchange_);
@@ -600,9 +721,14 @@ private:
 
     void start_run() {
         if (running_) return;
-        const Query request = query();
-        if (request.main_code.empty() && request.contract_code.empty()) {
-            MessageBoxW(hwnd_, L"请填写主连代码或期货代码。", L"参数不完整", MB_OK | MB_ICONINFORMATION);
+        Query request;
+        try { request = query(); }
+        catch (const std::exception& error) {
+            MessageBoxW(hwnd_, wide(error.what()).c_str(), L"参数有误", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        if (request.main_code.empty()) {
+            MessageBoxW(hwnd_, L"请填写品种代码，例如 RB。期货代码留空即回测主连。", L"参数不完整", MB_OK | MB_ICONINFORMATION);
             return;
         }
         running_ = true;
@@ -652,14 +778,17 @@ private:
     std::wstring build_log(const BacktestRun& run) const {
         std::wostringstream out;
         out << L"数据源: " << wide(run.result.provider) << L"    样本数: " << run.result.rows.size() << L"\r\n";
+        if (!run.result.message.empty()) out << wide(run.result.message) << L"\r\n";
+        if (!run.result.data_notice.empty()) out << wide(run.result.data_notice) << L"\r\n";
         out << L"------------------------------------------------------------\r\n";
         std::size_t events = 0;
         for (const auto& row : run.result.rows) {
-            if (row.buy == 0 && row.sell == 0 && row.profit == 0) continue;
+            if (row.buy == 0 && row.sell == 0 && row.profit == 0 && row.note.empty()) continue;
             out << wide(row.date) << L"  ";
             if (row.buy != 0) out << L"买入 @ " << number(row.buy) << L"  ";
             if (row.sell != 0) out << L"卖出 @ " << number(row.sell) << L"  ";
-            if (row.profit != 0) out << L"盈亏 " << (row.profit > 0 ? L"+" : L"") << number(row.profit);
+            if (row.profit != 0) out << L"盈亏 " << (row.profit > 0 ? L"+" : L"") << number(row.profit) << L"  ";
+            if (!row.note.empty()) out << L"[" << wide(row.note) << L"]";
             out << L"\r\n";
             ++events;
         }
@@ -705,6 +834,7 @@ private:
         std::wostringstream status;
         status << L"回测完成 · " << wide(last_->result.provider) << L" · " << last_->result.rows.size()
                << L" 条数据 · 耗时 " << std::fixed << std::setprecision(1) << elapsed << L"s";
+        if (last_->result.limited_data) status << L" · 部分时间范围无数据，详见日志";
         set_text(status_, status.str());
     }
 
@@ -747,20 +877,36 @@ private:
             HDC dc = reinterpret_cast<HDC>(wp);
             const HWND control_hwnd = reinterpret_cast<HWND>(lp);
             const bool on_window_background = control_hwnd == title_ || control_hwnd == status_ || control_hwnd == member_label_;
+            const bool on_tile = std::find(kpi_names_.begin(), kpi_names_.end(), control_hwnd) != kpi_names_.end() ||
+                                 std::find(kpi_values_.begin(), kpi_values_.end(), control_hwnd) != kpi_values_.end();
+            const bool muted = control_hwnd == status_ || control_hwnd == member_label_ || control_hwnd == description_ ||
+                std::find(kpi_names_.begin(), kpi_names_.end(), control_hwnd) != kpi_names_.end() ||
+                control_hwnd == main_label_ || control_hwnd == contract_label_ || control_hwnd == exchange_label_ ||
+                control_hwnd == start_label_ || control_hwnd == end_label_ || control_hwnd == buffer_label_ ||
+                std::find(parameter_labels_.begin(), parameter_labels_.end(), control_hwnd) != parameter_labels_.end();
+            COLORREF text = muted ? kMuted : kText;
+            if (control_hwnd == kpi_values_[0] && last_) {
+                const double total = last_->analytics.total_profit;
+                text = total > 0 ? kPositive : (total < 0 ? kNegative : kText);
+            }
+            if (control_hwnd == kpi_values_[3] && last_ && last_->analytics.max_drawdown != 0) text = kNegative;
+            const COLORREF back = on_window_background ? kBackground : (on_tile ? kTile : kCard);
             SetBkMode(dc, OPAQUE);
-            SetBkColor(dc, on_window_background ? kBackground : kCard);
-            SetTextColor(dc, kText);
-            return reinterpret_cast<LRESULT>(on_window_background ? background_brush_ : edit_brush_);
+            SetBkColor(dc, back);
+            SetTextColor(dc, text);
+            return reinterpret_cast<LRESULT>(on_window_background ? background_brush_ : (on_tile ? tile_brush_ : edit_brush_));
         }
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wp); SetBkColor(dc, kCard); SetTextColor(dc, kText);
             return reinterpret_cast<LRESULT>(edit_brush_);
         }
         case WM_COMMAND:
+            if (HIWORD(wp) == BN_CLICKED && LOWORD(wp) >= ID_STRATEGY_FIRST && LOWORD(wp) < ID_STRATEGY_FIRST + 8) {
+                if (!running_) set_mode(static_cast<StrategyMode>(LOWORD(wp) - ID_STRATEGY_FIRST));
+                return 0;
+            }
             if (HIWORD(wp) == BN_CLICKED) {
                 switch (LOWORD(wp)) {
-                case ID_MODE_BOLL: set_mode(StrategyMode::Bollinger); return 0;
-                case ID_MODE_MACD: set_mode(StrategyMode::Macd); return 0;
                 case ID_RUN: start_run(); return 0;
                 case ID_EXPORT: export_result(); return 0;
                 case ID_COPY: copy_invite(); return 0;

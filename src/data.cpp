@@ -1,5 +1,6 @@
 #include "data.h"
 #include "json.h"
+#include "strategy_parameters.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -88,35 +89,75 @@ std::string date_before(const std::string& date) {
 void normalize(std::vector<Candle>& rows) { std::sort(rows.begin(), rows.end(), [](const Candle& a, const Candle& b) { return a.date < b.date; }); rows.erase(std::unique(rows.begin(), rows.end(), [](const Candle& a, const Candle& b) { return a.date == b.date; }), rows.end()); }
 }
 
-std::vector<Candle> DataProvider::fetch(const Query& q) const {
+std::vector<Candle> DataProvider::fetch(const Query& q, DataCoverage* coverage) const {
     if (q.start_date.empty() || q.end_date.empty()) throw std::runtime_error("请填写起止日期");
+    if (q.start_date > q.end_date) throw std::runtime_error("开始日期不能晚于结束日期");
+    validate_strategy_parameters(q.mode, q.parameters);
+    const bool intraday = q.mode == StrategyMode::Fieri || q.mode == StrategyMode::DualThrust || q.mode == StrategyMode::RBreaker;
+    if (q.main_code.empty()) throw std::runtime_error("请填写品种代码，例如 RB");
     const std::string before = date_before(q.start_date); std::vector<Candle> rows;
-    if (!q.main_code.empty()) {
-        std::string symbol = q.main_code;
-        std::transform(symbol.begin(), symbol.end(), symbol.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-        // Accept both a product code (RB -> RB0) and an explicit continuous or
-        // dated contract (RB0/RB2410) as entered by the original program.
-        const bool has_digit = std::any_of(symbol.begin(), symbol.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
-        if (!has_digit) symbol += '0';
-        // Sina returns the complete history for a continuous symbol; filter it below.
-        const std::string url = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var=/InnerFuturesNewService.getDailyKLine?symbol=" + symbol;
-        try {
-            rows = parse_sina(http_request(widen_ascii(url)));
-        } catch (const std::exception&) {
-            // Keep compatibility with the older JSONP route used by the original build.
-            const std::string legacy = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php//InnerFuturesNewService.getDailyKLine?symbol=" + symbol;
-            rows = parse_sina(http_request(widen_ascii(legacy)));
-        }
-    } else {
-        const std::string token = env("TUSHARE_TOKEN"); if (token.empty()) throw std::runtime_error("未配置 TUSHARE_TOKEN；如使用主连代码可绕过 Tushare");
-        static const std::map<std::string, std::string> suffix{{"中金所", ".CFX"}, {"上期所", ".SHF"}, {"大商所", ".DCE"}, {"郑商所", ".ZCE"}, {"上期能源", ".INE"}, {"广期所", ".GFE"}};
-        const auto it = suffix.find(q.exchange); if (it == suffix.end()) throw std::runtime_error("请选择有效交易所"); const std::string code = q.contract_code + it->second;
-        const auto request = [&](const std::string& start, const std::string& end) { std::ostringstream body; body << "{\"api_name\":\"fut_daily\",\"token\":\"" << token << "\",\"params\":{\"ts_code\":\"" << code << "\",\"start_date\":\"" << start << "\",\"end_date\":\"" << end << "\"},\"fields\":\"\"}"; return parse_tushare(http_request(L"https://api.tushare.pro", body.str())); };
-        auto before_rows = request(before, q.start_date); auto current_rows = request(q.start_date, q.end_date); rows.insert(rows.end(), before_rows.begin(), before_rows.end()); rows.insert(rows.end(), current_rows.begin(), current_rows.end());
-    }
-    normalize(rows);
     auto key = [](std::string value) { value.erase(std::remove(value.begin(), value.end(), '-'), value.end()); return value.substr(0, 8); };
-    const std::string min_date = key(before), max_date = key(q.end_date); rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const Candle& row) { const auto d = key(row.date); return d < min_date || d > max_date; }), rows.end());
+    // 拉哪个：期货代码留空 = 主连(品种 + "0")，填了 = 具体合约(品种 + 期货代码)。
+    const std::string symbol = q.main_code + (q.contract_code.empty() ? std::string("0") : q.contract_code);
+    std::string source;
+    if (intraday) {
+        const std::string url = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/=/InnerFuturesNewService.getFewMinLine?symbol=" + symbol + "&type=" + std::to_string(q.mode == StrategyMode::RBreaker ? 5 : q.parameters.bar_minutes);
+        rows = parse_sina(http_request(widen_ascii(url)));
+        source = "akshare(新浪) " + symbol;
+    } else {
+        // 优先 akshare(新浪)；新浪没有这段行情时再用 Tushare。
+        std::string sina_error;
+        try {
+            const std::string url = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var=/InnerFuturesNewService.getDailyKLine?symbol=" + symbol;
+            rows = parse_sina(http_request(widen_ascii(url)));
+        } catch (const std::exception& error) { sina_error = error.what(); rows.clear(); }
+        const bool sina_has_range = std::any_of(rows.begin(), rows.end(), [&](const Candle& row) {
+            const auto d = key(row.date); return d >= q.start_date && d <= q.end_date;
+        });
+        if (sina_has_range) source = "akshare(新浪) " + symbol;
+        else {
+            const std::string token = env("TUSHARE_TOKEN");
+            if (token.empty()) throw std::runtime_error("akshare(新浪)没有 " + symbol + " 在所选区间的行情，且未配置 TUSHARE_TOKEN，无法改用 Tushare");
+            static const std::map<std::string, std::string> suffix{{"中金所", ".CFX"}, {"上期所", ".SHF"}, {"大商所", ".DCE"}, {"郑商所", ".ZCE"}, {"上期能源", ".INE"}, {"广期所", ".GFE"}};
+            const auto it = suffix.find(q.exchange);
+            // Tushare 代码：主力 = 品种 + 后缀，合约 = 品种 + 期货代码 + 后缀
+            const std::string code = q.main_code + q.contract_code + (it == suffix.end() ? std::string(".ZCE") : it->second);
+            std::ostringstream body;
+            body << "{\"api_name\":\"fut_daily\",\"token\":\"" << token << "\",\"params\":{\"ts_code\":\"" << code << "\",\"start_date\":\"" << before << "\",\"end_date\":\"" << q.end_date << "\"},\"fields\":\"\"}";
+            rows = parse_tushare(http_request(L"https://api.tushare.pro", body.str()));
+            source = "Tushare " + code;
+        }
+    }
+    normalize(rows);  // 按日期排序并去重(开始日不再重复)
+    if (coverage) coverage->source = source;
+    if (intraday) {
+        // Trade only the day session: Sina's night bars use calendar dates rather
+        // than the exchange trading date, so daily references cannot be aligned safely.
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [](const Candle& row) {
+            return row.date.size() < 16 || row.date.substr(11, 5) < "09:00" || row.date.substr(11, 5) > "15:00";
+        }), rows.end());
+    }
+    auto actual_coverage = describe_data_coverage(rows, q);
+    actual_coverage.source = source;
+    if (coverage) *coverage = actual_coverage;
+    const std::string min_date = key(before), max_date = key(q.end_date);
+    rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const Candle& row) {
+        const auto d = key(row.date); return d < min_date || d > max_date;
+    }), rows.end());
+    if (intraday) {
+        const std::string daily_url = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var=/InnerFuturesNewService.getDailyKLine?symbol=" + symbol;
+        auto daily = parse_sina(http_request(widen_ascii(daily_url)));
+        normalize(daily);
+        std::map<std::string, Candle> previous;
+        for (size_t i = 1; i < daily.size(); ++i) previous[key(daily[i].date)] = daily[i - 1];
+        for (auto& row : rows) {
+            const auto it = previous.find(key(row.date));
+            if (it == previous.end()) continue;
+            row.previous_high = it->second.high;
+            row.previous_low = it->second.low;
+            row.previous_close = it->second.close;
+        }
+    }
     return rows;
 }
 
@@ -124,7 +165,16 @@ std::string csv_escape(const std::string& value) { if (value.find_first_of(",\"\
 
 bool export_csv(const std::string& path, const BacktestResult& result, std::string& error) {
     std::ofstream out(path, std::ios::binary); if (!out) { error = "无法写入 CSV 文件"; return false; }
-    out << "date,open,high,low,close,volume,open_interest,settle,mid,top,bottom,diff,dea,macd,state,buy,sell,profit\n";
-    out << std::setprecision(12); for (const auto& c : result.rows) out << csv_escape(c.date) << ',' << c.open << ',' << c.high << ',' << c.low << ',' << c.close << ',' << c.volume << ',' << c.open_interest << ',' << c.settle << ',' << c.mid << ',' << c.top << ',' << c.bottom << ',' << c.diff << ',' << c.dea << ',' << c.macd << ',' << c.state << ',' << c.buy << ',' << c.sell << ',' << c.profit << "\n";
+    out << "date,open,high,low,close,volume,open_interest,settle,mid,top,bottom,diff,dea,macd,state,buy,sell,profit,note\n";
+    out << std::setprecision(12);
+    for (const auto& c : result.rows) {
+        out << csv_escape(c.date) << ',' << c.open << ',' << c.high << ',' << c.low << ',' << c.close << ',' << c.volume << ',' << c.open_interest << ',' << c.settle << ',' << c.mid << ',' << c.top << ',' << c.bottom << ',' << c.diff << ',' << c.dea << ',' << c.macd << ',' << c.state << ',';
+        if (!c.buy_empty) out << c.buy;
+        out << ',';
+        if (!c.sell_empty) out << c.sell;
+        out << ',';
+        if (!c.profit_empty) out << c.profit;
+        out << ',' << csv_escape(c.note) << '\n';
+    }
     return true;
 }

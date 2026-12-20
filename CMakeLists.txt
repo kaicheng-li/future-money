@@ -13,6 +13,7 @@ add_executable(ArbitrageTool WIN32
     src/analytics.cpp
     src/data.cpp
     src/strategy.cpp
+    src/legacy_strategy.cpp
     src/json.cpp
     src/member_client.cpp
 )
