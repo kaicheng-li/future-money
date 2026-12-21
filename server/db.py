@@ -97,6 +97,12 @@ def conn():
 def init():
     conn().executescript(SCHEMA)
 
+def close():
+    c = getattr(_local, "c", None)
+    if c is not None:
+        c.close()
+        del _local.c
+
 class tx:
     """BEGIN IMMEDIATE 事务,保证扣额度等操作原子。"""
     def __enter__(self):

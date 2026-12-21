@@ -1,23 +1,12 @@
-# Visual Studio and CMake state
-.vs/
-out/
-
-# Local build output
+# Generated/runtime files
 build/
-
-# MSVC intermediates
-*.obj
-*.pdb
-*.ilk
-*.idb
-*.res
-*.manifest
-
-# Generated binaries
-*.exe
-*.dll
-*.lib
-
-# server
+.venv/
+native/
+**/__pycache__/
+.pytest_cache/
 server/member.db*
-server/__pycache__/
+.env
+backups/
+.vs/
+*.egg-info/
+dist/

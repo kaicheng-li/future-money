@@ -3,6 +3,7 @@
 #include "model.h"
 
 #include <algorithm>
+#include <vector>
 #include <stdexcept>
 
 struct DataCoverage {

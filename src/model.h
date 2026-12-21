@@ -1,12 +1,17 @@
 #pragma once
 
 #include <string>
-#include <vector>
 
 enum class StrategyMode { Bollinger, Macd, DualMovingAverage, BollingerReversion, Turtle,
-                          Fieri, DualThrust, RBreaker };
+                          Fieri, DualThrust, RBreaker, AtrChannel, Momentum, RsiReversion, MovingAverageAtr };
 
 struct StrategyParameters {
+    int boll_period = 26;
+    int macd_fast = 12;
+    int macd_slow = 26;
+    int macd_signal = 9;
+    bool add_enabled = false;
+    double add_ratio = 0;
     int fast_period = 10;
     int slow_period = 30;
     int band_period = 20;
@@ -26,7 +31,6 @@ struct Query {
     StrategyMode mode = StrategyMode::Bollinger;
     std::string main_code;
     std::string contract_code;
-    std::string buffer;
     std::string start_date;
     std::string end_date;
     std::string exchange;
@@ -45,28 +49,4 @@ struct Candle {
     double previous_high = 0;
     double previous_low = 0;
     double previous_close = 0;
-    double mid = 0;
-    double top = 0;
-    double bottom = 0;
-    double diff = 0;
-    double dea = 0;
-    double macd = 0;
-    int state = 0;
-    double buy = 0;
-    double sell = 0;
-    double profit = 0;
-    std::string note;
-    // The original pandas outputs distinguish an empty cell from numeric zero.
-    bool buy_empty = false;
-    bool sell_empty = false;
-    bool profit_empty = false;
-};
-
-struct BacktestResult {
-    std::vector<Candle> rows;
-    double total_profit = 0;
-    std::string provider;
-    std::string message;
-    std::string data_notice;
-    bool limited_data = false;
 };

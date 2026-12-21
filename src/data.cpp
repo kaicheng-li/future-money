@@ -2,46 +2,23 @@
 #include "json.h"
 #include "strategy_parameters.h"
 
-#include <windows.h>
-#include <winhttp.h>
+#include "web/runtime_bridge.h"
 
 #include <algorithm>
 #include <cstdlib>
-#include <fstream>
 #include <iomanip>
 #include <map>
 #include <sstream>
 #include <stdexcept>
 #include <ctime>
 #include <cctype>
+#include <mutex>
 
 namespace {
 std::string env(const char* name) { const char* value = std::getenv(name); return value ? value : ""; }
 
-std::wstring widen_ascii(const std::string& value) { return std::wstring(value.begin(), value.end()); }
-
-std::string http_request(const std::wstring& url, const std::string& body = {}) {
-    URL_COMPONENTS parts{}; parts.dwStructSize = sizeof(parts); wchar_t host[256]{}; wchar_t path[2048]{}; wchar_t extra[2048]{};
-    parts.lpszHostName = host; parts.dwHostNameLength = 255; parts.lpszUrlPath = path; parts.dwUrlPathLength = 2047; parts.lpszExtraInfo = extra; parts.dwExtraInfoLength = 2047;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts)) throw std::runtime_error("invalid request URL");
-    HINTERNET session = WinHttpOpen(L"ArbitrageTool/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
-    if (!session) throw std::runtime_error("WinHttpOpen failed");
-    HINTERNET connect = WinHttpConnect(session, host, parts.nPort, 0);
-    std::wstring target = std::wstring(path) + extra; HINTERNET request = connect ? WinHttpOpenRequest(connect, body.empty() ? L"GET" : L"POST", target.c_str(), nullptr, nullptr, nullptr, parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : nullptr;
-    if (!request) { if (connect) WinHttpCloseHandle(connect); WinHttpCloseHandle(session); throw std::runtime_error("cannot open HTTP request"); }
-    BOOL ok;
-    if (body.empty()) ok = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-    else { const wchar_t* headers = L"Content-Type: application/json\r\n"; ok = WinHttpSendRequest(request, headers, static_cast<DWORD>(-1), (LPVOID)body.data(), static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0); }
-    if (ok) ok = WinHttpReceiveResponse(request, nullptr);
-    std::string result;
-    if (ok) {
-        DWORD size = 0;
-        do { if (!WinHttpQueryDataAvailable(request, &size) || !size) break; std::string chunk(size, '\0'); DWORD read = 0; if (!WinHttpReadData(request, chunk.data(), size, &read)) break; result.append(chunk.data(), read); } while (size);
-    }
-    WinHttpCloseHandle(request); WinHttpCloseHandle(connect); WinHttpCloseHandle(session);
-    if (!ok) throw std::runtime_error("HTTP request failed");
-    if (result.empty()) throw std::runtime_error("HTTP response was empty");
-    return result;
+std::string http_request(const std::string& url, const std::string& body = {}) {
+    return runtime::http_request(url, body);
 }
 
 double number(const Json& value) {
@@ -83,6 +60,7 @@ std::vector<Candle> parse_tushare(const std::string& text) {
 
 std::string date_before(const std::string& date) {
     std::tm tm{}; std::istringstream in(date); in >> std::get_time(&tm, "%Y%m%d"); if (in.fail()) throw std::runtime_error("日期格式应为 YYYYMMDD");
+    static std::mutex calendar_mutex; std::lock_guard<std::mutex> calendar_lock(calendar_mutex);
     std::time_t t = std::mktime(&tm); t -= 100 * 24 * 60 * 60; tm = *std::localtime(&t); std::ostringstream out; out << std::put_time(&tm, "%Y%m%d"); return out.str();
 }
 
@@ -102,14 +80,14 @@ std::vector<Candle> DataProvider::fetch(const Query& q, DataCoverage* coverage) 
     std::string source;
     if (intraday) {
         const std::string url = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/=/InnerFuturesNewService.getFewMinLine?symbol=" + symbol + "&type=" + std::to_string(q.mode == StrategyMode::RBreaker ? 5 : q.parameters.bar_minutes);
-        rows = parse_sina(http_request(widen_ascii(url)));
+        rows = parse_sina(http_request(url));
         source = "akshare(新浪) " + symbol;
     } else {
         // 优先 akshare(新浪)；新浪没有这段行情时再用 Tushare。
         std::string sina_error;
         try {
             const std::string url = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var=/InnerFuturesNewService.getDailyKLine?symbol=" + symbol;
-            rows = parse_sina(http_request(widen_ascii(url)));
+            rows = parse_sina(http_request(url));
         } catch (const std::exception& error) { sina_error = error.what(); rows.clear(); }
         const bool sina_has_range = std::any_of(rows.begin(), rows.end(), [&](const Candle& row) {
             const auto d = key(row.date); return d >= q.start_date && d <= q.end_date;
@@ -124,7 +102,7 @@ std::vector<Candle> DataProvider::fetch(const Query& q, DataCoverage* coverage) 
             const std::string code = q.main_code + q.contract_code + (it == suffix.end() ? std::string(".ZCE") : it->second);
             std::ostringstream body;
             body << "{\"api_name\":\"fut_daily\",\"token\":\"" << token << "\",\"params\":{\"ts_code\":\"" << code << "\",\"start_date\":\"" << before << "\",\"end_date\":\"" << q.end_date << "\"},\"fields\":\"\"}";
-            rows = parse_tushare(http_request(L"https://api.tushare.pro", body.str()));
+            rows = parse_tushare(http_request("https://api.tushare.pro", body.str()));
             source = "Tushare " + code;
         }
     }
@@ -146,7 +124,7 @@ std::vector<Candle> DataProvider::fetch(const Query& q, DataCoverage* coverage) 
     }), rows.end());
     if (intraday) {
         const std::string daily_url = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var=/InnerFuturesNewService.getDailyKLine?symbol=" + symbol;
-        auto daily = parse_sina(http_request(widen_ascii(daily_url)));
+        auto daily = parse_sina(http_request(daily_url));
         normalize(daily);
         std::map<std::string, Candle> previous;
         for (size_t i = 1; i < daily.size(); ++i) previous[key(daily[i].date)] = daily[i - 1];
@@ -159,22 +137,4 @@ std::vector<Candle> DataProvider::fetch(const Query& q, DataCoverage* coverage) 
         }
     }
     return rows;
-}
-
-std::string csv_escape(const std::string& value) { if (value.find_first_of(",\"\n") == std::string::npos) return value; return "\"" + value + "\""; }
-
-bool export_csv(const std::string& path, const BacktestResult& result, std::string& error) {
-    std::ofstream out(path, std::ios::binary); if (!out) { error = "无法写入 CSV 文件"; return false; }
-    out << "date,open,high,low,close,volume,open_interest,settle,mid,top,bottom,diff,dea,macd,state,buy,sell,profit,note\n";
-    out << std::setprecision(12);
-    for (const auto& c : result.rows) {
-        out << csv_escape(c.date) << ',' << c.open << ',' << c.high << ',' << c.low << ',' << c.close << ',' << c.volume << ',' << c.open_interest << ',' << c.settle << ',' << c.mid << ',' << c.top << ',' << c.bottom << ',' << c.diff << ',' << c.dea << ',' << c.macd << ',' << c.state << ',';
-        if (!c.buy_empty) out << c.buy;
-        out << ',';
-        if (!c.sell_empty) out << c.sell;
-        out << ',';
-        if (!c.profit_empty) out << c.profit;
-        out << ',' << csv_escape(c.note) << '\n';
-    }
-    return true;
 }

@@ -10,8 +10,7 @@ INVITE_REWARD = int(os.environ.get("INVITE_REWARD", 5))
 INVITE_MONTHLY_CAP = int(os.environ.get("INVITE_MONTHLY_CAP", 20))   # 每人每 30 天最多获得几次邀请奖励
 MAX_DEVICES = int(os.environ.get("MAX_DEVICES", 2))
 RESERVE_TIMEOUT = int(os.environ.get("RESERVE_TIMEOUT", 1800))        # 预扣超时自动退还(秒)
-SMS_MODE = os.environ.get("SMS_MODE", "dev")                          # dev | webhook
-DEV_CODE = os.environ.get("DEV_CODE", "123456")
+SMS_MODE = os.environ.get("SMS_MODE", "webhook")
 SESSION_TTL = 30 * 86400
 PHONE_RE = re.compile(r"^1\d{10}$")
 
@@ -24,9 +23,6 @@ def _h(s): return hashlib.sha256(s.encode()).hexdigest()
 
 # ---------------- 短信验证码 ----------------
 def _deliver_sms(phone, code, purpose):
-    if SMS_MODE == "dev":
-        print(f"[SMS-DEV] {phone} {purpose} code={code}")
-        return
     if SMS_MODE == "webhook":      # 接入任意短信服务:把它封装成一个 HTTP 接口,地址放环境变量
         import httpx
         r = httpx.post(os.environ["SMS_WEBHOOK_URL"], json={"phone": phone, "code": code, "purpose": purpose}, timeout=10)
@@ -34,6 +30,8 @@ def _deliver_sms(phone, code, purpose):
     raise RuntimeError("unknown SMS_MODE")
 
 def send_code(phone, purpose):
+    if SMS_MODE != "webhook" or not os.environ.get("SMS_WEBHOOK_URL"):
+        raise ApiError("sms_unconfigured", "短信服务未配置，请联系管理员", 503)
     if not PHONE_RE.match(phone): raise ApiError("bad_phone", "手机号格式不正确")
     if purpose not in ("register", "reset"): raise ApiError("bad_purpose", "参数错误")
     c = db.conn(); t = now()
@@ -45,7 +43,7 @@ def send_code(phone, purpose):
         if last and t - last < 60: raise ApiError("too_fast", "发送过于频繁,请 60 秒后再试", 429)
         day = c.execute("SELECT COUNT(*) n FROM sms_log WHERE phone=? AND created_at>?", (phone, t - 86400)).fetchone()["n"]
         if day >= 10: raise ApiError("sms_limit", "今日验证码次数已达上限", 429)
-        code = DEV_CODE if SMS_MODE == "dev" else f"{secrets.randbelow(10**6):06d}"
+        code = f"{secrets.randbelow(10**6):06d}"
         c.execute("INSERT OR REPLACE INTO sms_codes VALUES(?,?,?,?,0,?)", (phone, purpose, _h(code), t + 300, t))
         c.execute("INSERT INTO sms_log VALUES(?,?)", (phone, t))
     _deliver_sms(phone, code, purpose)
@@ -71,12 +69,20 @@ def _check_pw(pw, h): return bcrypt.checkpw(pw.encode(), h.encode())
 def _check_password_strength(pw):
     if not pw or len(pw) < 6 or len(pw) > 64: raise ApiError("weak_password", "密码长度需为 6~64 位")
 
+ADMIN_CONSOLE_DEVICE = "admin-web"   # 管理后台不是客户端设备:不占用设备名额
+
 def _touch_device(c, user_id, device_id, allow_new=True):
     t = now()
+    if device_id == ADMIN_CONSOLE_DEVICE:
+        user = c.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone()
+        if not user or user["role"] != "admin": raise ApiError("forbidden", "需要管理员权限", 403)
+        return
     row = c.execute("SELECT 1 FROM devices WHERE user_id=? AND device_id=?", (user_id, device_id)).fetchone()
     if row: c.execute("UPDATE devices SET last_seen=? WHERE user_id=? AND device_id=?", (t, user_id, device_id)); return
     n = c.execute("SELECT COUNT(*) n FROM devices WHERE user_id=?", (user_id,)).fetchone()["n"]
-    if n >= MAX_DEVICES: raise ApiError("device_limit", f"登录设备已达上限({MAX_DEVICES} 台),请联系管理员重置", 403)
+    user = c.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone()
+    is_admin = user is not None and user["role"] == "admin"
+    if not is_admin and n >= MAX_DEVICES: raise ApiError("device_limit", f"登录设备已达上限({MAX_DEVICES} 台),请联系管理员重置", 403)
     c.execute("INSERT INTO devices VALUES(?,?,?,?)", (user_id, device_id, t, t))
 
 def _new_session(c, user_id, device_id):
