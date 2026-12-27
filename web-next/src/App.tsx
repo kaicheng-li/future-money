@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   X,
   ClipboardCheck,
+  BookOpen,
 } from 'lucide-react';
 import { rpc, STAGE_LABELS } from './lib/api';
 import { useWorkbenchStore } from './store/useWorkbenchStore';
@@ -24,6 +25,7 @@ import { RunsCompareView } from './views/RunsCompareView';
 import { ReportVaultView } from './views/ReportVaultView';
 import { DataSpecsView } from './views/DataSpecsView';
 import { AuditView } from './views/AuditView';
+import { DocsView } from './views/DocsView';
 import type {
   AccountInfo,
   ActiveJob,
@@ -40,6 +42,7 @@ const NAV_ITEMS = [
   { to: '/runs', label: '运行与对比', icon: GitCompare },
   { to: '/reports', label: '报告档案库', icon: FileCheck2 },
   { to: '/data', label: '数据与合约', icon: Database },
+  { to: '/docs', label: '文档中心', icon: BookOpen },
 ];
 
 function WorkbenchShell({ account }: { account: AccountInfo }) {
@@ -199,13 +202,14 @@ function WorkbenchShell({ account }: { account: AccountInfo }) {
                 />
               }
             />
-            <Route path="/audit" element={<AuditView account={account} />} />
+            <Route path="/audit" element={<AuditView account={account} strategies={strategies} contracts={contracts} />} />
             <Route
               path="/runs"
               element={<RunsCompareView strategies={strategies} contracts={contracts} />}
             />
             <Route path="/reports" element={<ReportVaultView reports={reports} />} />
             <Route path="/data" element={<DataSpecsView contracts={contracts} />} />
+            <Route path="/docs" element={<DocsView strategies={strategies} />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </main>

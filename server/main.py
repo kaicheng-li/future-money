@@ -202,3 +202,4 @@ def v1_me(u=Depends(current_user)):
 
 import workbench
 workbench.install(app)
+# SPA fallback is handled by workbench.install() — do not add another here.

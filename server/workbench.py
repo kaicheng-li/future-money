@@ -242,6 +242,24 @@ def rpc(request: Request, body: dict = Body(...)):
     elif method=="audit.contract_specs":
         # 返回内置合约规格供前端展示 / 供用户覆盖
         data=audit.CONTRACT_SPECS
+    elif method=="audit.signal_check":
+        # 信号一致性校验：用户成交 vs 策略模板信号
+        text=p.get("csv","")
+        if not text:raise core.ApiError("bad_request","请提供 csv 字段",400)
+        if len(text)>2*1024*1024:raise core.ApiError("too_large","CSV 文件不能超过 2 MB",400)
+        try:
+            trades=audit.parse_csv(text)
+        except ValueError as e:
+            raise core.ApiError("parse_error",str(e),400)
+        strategy_mode=int(p.get("strategy_mode",0))
+        strategy_params=p.get("strategy_params") or ["","","",""]
+        symbol=p.get("symbol","RB")
+        exchange=p.get("exchange","上期所")
+        try:
+            result=audit.compare_with_strategy(trades,strategy_mode,strategy_params,symbol,exchange,uid)
+        except Exception as e:
+            raise core.ApiError("signal_error",f"信号校验失败：{e}",500)
+        data=result
     else:raise core.ApiError("no_method","未知接口",404)
     return {"ok":True,"data":data}
 
@@ -337,8 +355,11 @@ def install(app):
     if use_next:
         @app.get("/{spa_path:path}")
         def spa_fallback(spa_path:str):
-            if spa_path.startswith(("api/","auth/","v1/","admin","verify/","health","me","quota/")):
+            # Only block actual API/server routes, let all frontend routes through
+            if spa_path.startswith(("api/","auth/","v1/","verify/","health","healthz","admin","quota/","me")):
                 raise core.ApiError("not_found","接口不存在",404)
+            # Serve real files first (e.g. favicon.ico, robots.txt)
             candidate=dist_dir/spa_path
             if candidate.is_file():return FileResponse(candidate)
+            # Everything else → SPA index (React Router handles it)
             return FileResponse(index_file,headers={"Content-Security-Policy":csp})

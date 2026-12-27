@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import {
   Upload,
   CheckCircle2,
@@ -11,11 +11,13 @@ import {
   TrendingDown,
   ChevronDown,
   ChevronUp,
+  GitCompare,
+  Target,
 } from 'lucide-react';
 import { rpc, fmtNum, fmtPct } from '../lib/api';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import { EquityChart } from '../components/EquityChart';
-import type { AccountInfo } from '../types/api';
+import type { AccountInfo, StrategySpec, ContractSpec } from '../types/api';
 
 interface AuditTrade {
   row: number;
@@ -56,8 +58,25 @@ interface AuditResult {
   price_warnings: Array<{ row: number; contract: string; type: string; price: number; date: string; low: number; high: number; msg: string }>;
   cost_warnings: Array<{ row: number; contract: string; reported: number; computed: number; msg: string }>;
   impossible_trades: number[];
+  limit_violations: Array<{ row: number; contract: string; type: string; price: number; date: string; limit_low: number; limit_high: number; msg: string }>;
+  non_trading_day: Array<{ row: number; contract: string; date: string; type: string; msg: string }>;
+  low_volume_trades: Array<{ row: number; contract: string; entry_vol: number; exit_vol: number; msg: string }>;
   trades: AuditTrade[];
   equity_series: [string, number][];
+}
+
+interface SignalCheckResult {
+  strategy_mode: number;
+  strategy_name: string;
+  date_range: string;
+  total_signals: number;
+  matched_signals: number;
+  consistency_rate: number;
+  missed_signals: Array<{ date: string; strategy_direction: number; msg: string }>;
+  extra_trades: Array<{ row: number; date: string; contract: string; direction: number; msg: string }>;
+  direction_mismatch: Array<{ date: string; strategy_direction: number; user_directions: number[]; msg: string }>;
+  checks: CheckItem[];
+  error?: string;
 }
 
 const TEMPLATE_CSV = `contract,direction,lots,entry_time,exit_time,entry,exit,pnl,commission
@@ -67,15 +86,21 @@ RB2501,多,2,2024-11-01,2024-11-05,3400,3360,-920,13.8`;
 
 interface Props {
   account: AccountInfo;
+  strategies: StrategySpec[];
+  contracts: ContractSpec[];
 }
 
-export function AuditView({ account: _account }: Props) {
+export function AuditView({ account: _account, strategies, contracts }: Props) {
   const pushToast = useWorkbenchStore((s) => s.pushToast);
   const fileRef = useRef<HTMLInputElement>(null);
   const [csvText, setCsvText] = useState('');
   const [result, setResult] = useState<AuditResult | null>(null);
+  const [signalResult, setSignalResult] = useState<SignalCheckResult | null>(null);
   const [showAllTrades, setShowAllTrades] = useState(false);
-  const [activeTab, setActiveTab] = useState<'checks' | 'trades' | 'warnings'>('checks');
+  const [activeTab, setActiveTab] = useState<'checks' | 'trades' | 'warnings' | 'signal'>('checks');
+  const [selectedStrategy, setSelectedStrategy] = useState<string>('dual-ma');
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('RB');
+  const [signalParams, setSignalParams] = useState<string[]>(['', '', '', '']);
 
   const parseMutation = useMutation({
     mutationFn: (text: string) =>
@@ -90,7 +115,30 @@ export function AuditView({ account: _account }: Props) {
     mutationFn: (text: string) => rpc<AuditResult>('audit.run', { csv: text }),
     onSuccess: (data) => {
       setResult(data);
+      setSignalResult(null);
       pushToast('体检完成', 'success');
+    },
+    onError: (e: Error) => pushToast(e.message, 'error'),
+  });
+
+  const signalMutation = useMutation({
+    mutationFn: (text: string) => {
+      const strategy = strategies.find((s) => s.key === selectedStrategy);
+      if (!strategy) throw new Error('请选择策略');
+      const contract = contracts.find((c) => c.symbol === selectedSymbol);
+      if (!contract) throw new Error('请选择品种');
+      return rpc<SignalCheckResult>('audit.signal_check', {
+        csv: text,
+        strategy_mode: strategy.mode,
+        strategy_params: signalParams,
+        symbol: selectedSymbol,
+        exchange: contract.exchange,
+      });
+    },
+    onSuccess: (data) => {
+      setSignalResult(data);
+      setActiveTab('signal');
+      pushToast(data.error ? '信号校验失败' : '信号一致性校验完成', data.error ? 'error' : 'success');
     },
     onError: (e: Error) => pushToast(e.message, 'error'),
   });
@@ -157,11 +205,12 @@ export function AuditView({ account: _account }: Props) {
         </div>
 
         {/* 适用场景说明 */}
-        <div className="mt-5 grid gap-3 sm:grid-cols-3">
+        <div className="mt-5 grid gap-3 sm:grid-cols-4">
           {[
             ['成本重算', '按交易所标准规格重新计算每笔手续费、保证金，对比你记录中的金额'],
             ['价格真实性', '验证每笔成交价是否在当日高低价区间内，检测统计不可能的完美时机'],
             ['收益复核', '重算净盈亏、胜率、盈亏比、最大回撤，与你的报告对比'],
+            ['信号一致性', '对比你的成交与策略模板信号，识别执行偏差'],
           ].map(([title, desc]) => (
             <div key={title} className="rounded-xl bg-slate-50 p-3.5">
               <div className="text-xs font-semibold text-slate-900">{title}</div>
@@ -272,7 +321,7 @@ export function AuditView({ account: _account }: Props) {
         )}
 
         {/* Run button */}
-        <div className="mt-5">
+        <div className="mt-5 flex flex-wrap items-center gap-3">
           <button
             type="button"
             disabled={!csvText.trim() || auditMutation.isPending}
@@ -282,9 +331,75 @@ export function AuditView({ account: _account }: Props) {
             <FileText className="h-4 w-4" />
             {auditMutation.isPending ? '体检运行中…' : '开始体检'}
           </button>
-          <span className="ml-3 text-xs text-slate-500">
+          <span className="text-xs text-slate-500">
             不消耗报告额度，仅用于成交记录分析
           </span>
+        </div>
+
+        {/* Signal consistency check */}
+        <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50/50 p-4">
+          <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+            <GitCompare className="h-4 w-4 text-indigo-600" />
+            信号一致性校验（可选）
+          </div>
+          <p className="mt-1 text-[11px] text-slate-500">
+            选择一个策略模板，系统将重跑该策略的信号序列，并与你的成交记录对比，识别执行偏差。
+          </p>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-600">策略模板</label>
+              <select
+                value={selectedStrategy}
+                onChange={(e) => setSelectedStrategy(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+              >
+                {strategies.map((s) => (
+                  <option key={s.key} value={s.key}>{s.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-600">品种</label>
+              <select
+                value={selectedSymbol}
+                onChange={(e) => setSelectedSymbol(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+              >
+                {contracts.map((c) => (
+                  <option key={c.symbol} value={c.symbol}>{c.symbol} - {c.exchange}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-600">参数（可选）</label>
+              <div className="flex gap-1">
+                {signalParams.slice(0, 2).map((v, i) => (
+                  <input
+                    key={i}
+                    value={v}
+                    onChange={(e) => {
+                      const next = [...signalParams];
+                      next[i] = e.target.value;
+                      setSignalParams(next);
+                    }}
+                    placeholder={['快线', '慢线'][i] || `参数${i + 1}`}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                  />
+                ))}
+              </div>
+            </div>
+            <div className="flex items-end">
+              <button
+                type="button"
+                disabled={!csvText.trim() || signalMutation.isPending}
+                onClick={() => signalMutation.mutate(csvText)}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 shadow-2xs hover:bg-indigo-50 disabled:opacity-50"
+              >
+                <Target className="h-3.5 w-3.5" />
+                {signalMutation.isPending ? '校验中…' : '运行信号校验'}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -373,14 +488,15 @@ export function AuditView({ account: _account }: Props) {
             )}
           </div>
 
-          {/* Tabs: Checks / Trades / Warnings */}
+          {/* Tabs: Checks / Trades / Warnings / Signal */}
           <div className="rounded-2xl border border-slate-200 bg-white p-6">
             <div className="mb-5 flex gap-1 border-b border-slate-200">
               {(
                 [
-                  ['checks', '六项体检'],
+                  ['checks', '十项体检'],
                   ['trades', `逐笔明细 (${result.trades.length})`],
-                  ['warnings', `异常汇总 (${result.price_warnings.length + result.cost_warnings.length + result.impossible_trades.length})`],
+                  ['warnings', `异常汇总 (${result.price_warnings.length + result.cost_warnings.length + result.impossible_trades.length + result.limit_violations.length + result.non_trading_day.length})`],
+                  ['signal', '信号一致性'],
                 ] as const
               ).map(([k, label]) => (
                 <button
@@ -561,6 +677,148 @@ export function AuditView({ account: _account }: Props) {
                         </div>
                       </section>
                     )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Signal Consistency */}
+            {activeTab === 'signal' && (
+              <div className="space-y-5">
+                {!signalResult ? (
+                  <div className="flex flex-col items-center py-10 text-center">
+                    <GitCompare className="h-10 w-10 text-slate-300" />
+                    <div className="mt-3 text-sm font-semibold text-slate-800">尚未运行信号一致性校验</div>
+                    <div className="mt-1 text-xs text-slate-500">
+                      在上方选择策略模板和品种，点击"运行信号校验"开始对比
+                    </div>
+                  </div>
+                ) : signalResult.error ? (
+                  <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+                    {signalResult.error}
+                  </div>
+                ) : (
+                  <>
+                    {/* Summary */}
+                    <div className="grid gap-3 sm:grid-cols-4">
+                      {[
+                        ['策略模板', signalResult.strategy_name],
+                        ['回测区间', signalResult.date_range],
+                        ['策略信号数', `${signalResult.total_signals}`],
+                        ['一致率', fmtPct(signalResult.consistency_rate)],
+                      ].map(([k, v]) => (
+                        <div key={k} className="rounded-xl bg-slate-50 p-3">
+                          <div className="text-[11px] text-slate-500">{k}</div>
+                          <div className="mt-0.5 text-sm font-bold text-slate-900">{v}</div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Check result */}
+                    {signalResult.checks.length > 0 && (
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        {signalResult.checks.map((c, i) => (
+                          <div key={i} className="rounded-xl border border-slate-200 p-4 text-xs">
+                            <div className="flex items-center justify-between font-semibold text-slate-900">
+                              <span>{c.name}</span>
+                              {checkIcon(c.status)}
+                            </div>
+                            <div
+                              className={`mt-1.5 rounded-lg px-2.5 py-1.5 text-[11px] ${
+                                c.status === '通过'
+                                  ? 'bg-emerald-50 text-emerald-800'
+                                  : c.status === '警告'
+                                    ? 'bg-amber-50 text-amber-800'
+                                    : 'bg-rose-50 text-rose-800'
+                              }`}
+                            >
+                              {c.evidence}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Details */}
+                    <div className="space-y-4">
+                      {signalResult.missed_signals.length > 0 && (
+                        <section>
+                          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-amber-800">
+                            <AlertTriangle className="h-4 w-4" />
+                            遗漏信号（{signalResult.missed_signals.length} 个）
+                          </div>
+                          <div className="space-y-2">
+                            {signalResult.missed_signals.slice(0, 20).map((s, i) => (
+                              <div key={i} className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs">
+                                <span className="font-semibold text-amber-900">{s.date}</span>
+                                <span className="ml-2 text-amber-700">{s.msg}</span>
+                              </div>
+                            ))}
+                            {signalResult.missed_signals.length > 20 && (
+                              <div className="text-xs text-slate-500">
+                                …还有 {signalResult.missed_signals.length - 20} 个
+                              </div>
+                            )}
+                          </div>
+                        </section>
+                      )}
+
+                      {signalResult.extra_trades.length > 0 && (
+                        <section>
+                          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-blue-800">
+                            <Target className="h-4 w-4" />
+                            额外成交（{signalResult.extra_trades.length} 笔）
+                          </div>
+                          <div className="space-y-2">
+                            {signalResult.extra_trades.slice(0, 20).map((t, i) => (
+                              <div key={i} className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-2.5 text-xs">
+                                <span className="font-semibold text-blue-900">第 {t.row} 行 {t.contract}</span>
+                                <span className="ml-2 text-blue-700">{t.msg}</span>
+                              </div>
+                            ))}
+                            {signalResult.extra_trades.length > 20 && (
+                              <div className="text-xs text-slate-500">
+                                …还有 {signalResult.extra_trades.length - 20} 笔
+                              </div>
+                            )}
+                          </div>
+                        </section>
+                      )}
+
+                      {signalResult.direction_mismatch.length > 0 && (
+                        <section>
+                          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-rose-800">
+                            <XCircle className="h-4 w-4" />
+                            方向不一致（{signalResult.direction_mismatch.length} 笔）
+                          </div>
+                          <div className="space-y-2">
+                            {signalResult.direction_mismatch.slice(0, 20).map((m, i) => (
+                              <div key={i} className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs">
+                                <span className="font-semibold text-rose-900">{m.date}</span>
+                                <span className="ml-2 text-rose-700">{m.msg}</span>
+                              </div>
+                            ))}
+                            {signalResult.direction_mismatch.length > 20 && (
+                              <div className="text-xs text-slate-500">
+                                …还有 {signalResult.direction_mismatch.length - 20} 笔
+                              </div>
+                            )}
+                          </div>
+                        </section>
+                      )}
+
+                      {signalResult.missed_signals.length === 0 &&
+                        signalResult.extra_trades.length === 0 &&
+                        signalResult.direction_mismatch.length === 0 && (
+                          <div className="flex flex-col items-center py-10 text-center">
+                            <CheckCircle2 className="h-10 w-10 text-emerald-500" />
+                            <div className="mt-3 text-sm font-semibold text-slate-800">信号执行完全一致</div>
+                            <div className="mt-1 text-xs text-slate-500">
+                              你的成交与策略信号完全匹配，没有发现偏差。
+                            </div>
+                          </div>
+                        )}
+                    </div>
                   </>
                 )}
               </div>

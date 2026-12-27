@@ -2,9 +2,10 @@
 接收用户提交的 CSV 成交记录，进行：
 1. 解析与字段校验
 2. 成本重算（手续费、滑点、保证金）
-3. 价格真实性校验（成交价是否在当日高低范围内）
+3. 价格真实性校验（成交价是否在当日高低范围内、涨跌停、交易日历、成交量）
 4. 收益与回撤指标复核
-5. 生成可读报告
+5. 信号一致性校验（用户成交 vs 策略模板信号）
+6. 生成可读报告
 """
 import csv
 import io
@@ -188,7 +189,7 @@ def _extract_symbol(contract: str) -> str:
 
 # ───────────────────────── 行情拉取 ─────────────────────────
 def _fetch_daily(symbol: str) -> dict[str, dict]:
-    """拉取某品种主连日线，返回 {YYYYMMDD: {high, low, close, ...}} 字典"""
+    """拉取某品种主连日线，返回 {YYYYMMDD: {high, low, close, open, prev_close, volume}} 字典"""
     url = (
         "https://stock2.finance.sina.com.cn/futures/api/jsonp.php"
         "/var=/InnerFuturesNewService.getDailyKLine?symbol=" + symbol + "0"
@@ -218,23 +219,45 @@ def _fetch_daily(symbol: str) -> dict[str, dict]:
         return {}
 
     result: dict[str, dict] = {}
+    prev_close: float | None = None
     for row in rows_raw:
-        if not isinstance(row, (list, tuple)) or len(row) < 5:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
             continue
         date_raw = str(row[0]).replace("-", "")[:8]
         try:
+            o, h, l, c = float(row[1]), float(row[2]), float(row[3]), float(row[4])
+            vol = float(row[5]) if len(row) > 5 and row[5] else 0.0
             result[date_raw] = {
-                "open": float(row[1]),
-                "high": float(row[2]),
-                "low": float(row[3]),
-                "close": float(row[4]),
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "prev_close": prev_close,
+                "volume": vol,
             }
+            prev_close = c
         except (TypeError, ValueError):
             continue
 
     if result:
         cache.set_market_cache(cache_key, json.dumps(result), ttl=3600 * 6)
     return result
+
+
+# ───────────────────────── 涨跌停 & 交易日历 ─────────────────────────
+def _calc_limit_price(bar: dict, spec: dict, direction: int) -> tuple[float, float]:
+    """根据前收盘和涨跌停幅度计算当日涨跌停价"""
+    prev = bar.get("prev_close") or bar.get("close")
+    limit_pct = spec.get("limit", 0.05)  # 默认 5%
+    if direction > 0:  # 多头买入，看涨停
+        return prev * (1 - limit_pct), prev * (1 + limit_pct)
+    else:  # 空头卖出，看跌停
+        return prev * (1 - limit_pct), prev * (1 + limit_pct)
+
+
+def _is_trading_day(date_str: str, daily_data: dict) -> bool:
+    """判断是否为交易日（有行情数据即为交易日）"""
+    return date_str in daily_data
 
 
 # ───────────────────────── 成本计算 ─────────────────────────
@@ -300,6 +323,9 @@ def run_audit(trades: list[dict], overrides: dict | None = None) -> dict:
     price_warnings = []
     cost_warnings = []
     impossible_trades = []
+    limit_violations = []      # 涨跌停违规
+    non_trading_day = []       # 非交易日成交
+    low_volume_trades = []     # 低成交量异常
 
     for t in trades:
         sym = _extract_symbol(t["contract"])
@@ -322,30 +348,86 @@ def run_audit(trades: list[dict], overrides: dict | None = None) -> dict:
         if not daily_sym:
             entry_check = exit_check = "no_data"
         else:
+            # 交易日历校验：开仓日/平仓日是否为交易日
+            if not _is_trading_day(t["entry_date"], daily_sym):
+                non_trading_day.append({
+                    "row": t["_row"], "contract": t["contract"],
+                    "date": t["entry_date"], "type": "entry",
+                    "msg": f"开仓日期 {t['entry_date']} 不是交易日（无行情数据）"
+                })
+                entry_check = "non_trading_day"
+            if not _is_trading_day(t["exit_date"], daily_sym):
+                non_trading_day.append({
+                    "row": t["_row"], "contract": t["contract"],
+                    "date": t["exit_date"], "type": "exit",
+                    "msg": f"平仓日期 {t['exit_date']} 不是交易日（无行情数据）"
+                })
+                exit_check = "non_trading_day"
+
+            # 涨跌停校验
+            if entry_bar and entry_check == "ok":
+                lo_limit, hi_limit = _calc_limit_price(entry_bar, spec, t["direction"])
+                if t["entry"] < lo_limit * 0.998 or t["entry"] > hi_limit * 1.002:
+                    entry_check = "limit_violation"
+                    limit_violations.append({
+                        "row": t["_row"], "contract": t["contract"],
+                        "type": "entry", "price": t["entry"],
+                        "date": t["entry_date"],
+                        "limit_low": round(lo_limit, 2), "limit_high": round(hi_limit, 2),
+                        "msg": f"开仓价 {t['entry']} 超出涨跌停范围 [{lo_limit:.1f}, {hi_limit:.1f}]"
+                    })
+
+            if exit_bar and exit_check == "ok":
+                lo_limit, hi_limit = _calc_limit_price(exit_bar, spec, -t["direction"])
+                if t["exit"] < lo_limit * 0.998 or t["exit"] > hi_limit * 1.002:
+                    exit_check = "limit_violation"
+                    limit_violations.append({
+                        "row": t["_row"], "contract": t["contract"],
+                        "type": "exit", "price": t["exit"],
+                        "date": t["exit_date"],
+                        "limit_low": round(lo_limit, 2), "limit_high": round(hi_limit, 2),
+                        "msg": f"平仓价 {t['exit']} 超出涨跌停范围 [{lo_limit:.1f}, {hi_limit:.1f}]"
+                    })
+
+            # 成交量异常检测（成交量极低时价格可能不真实）
+            if entry_bar and exit_bar:
+                entry_vol = entry_bar.get("volume", 0)
+                exit_vol = exit_bar.get("volume", 0)
+                # 如果成交量为 0 或极低，标记为可疑
+                if entry_vol == 0 or exit_vol == 0:
+                    low_volume_trades.append({
+                        "row": t["_row"], "contract": t["contract"],
+                        "entry_vol": entry_vol, "exit_vol": exit_vol,
+                        "msg": f"成交量异常：开仓日量={entry_vol}，平仓日量={exit_vol}，可能数据缺失"
+                    })
+
+            # 原有的价格区间校验
             if entry_bar:
                 lo, hi = entry_bar["low"], entry_bar["high"]
                 if t["entry"] < lo * 0.995 or t["entry"] > hi * 1.005:
-                    entry_check = "out_of_range"
+                    if entry_check == "ok":  # 只在未被其他检查标记时覆盖
+                        entry_check = "out_of_range"
                     price_warnings.append({
                         "row": t["_row"], "contract": t["contract"],
                         "type": "entry", "price": t["entry"],
                         "date": t["entry_date"], "low": lo, "high": hi,
                         "msg": f"开仓价 {t['entry']} 超出当日区间 [{lo}, {hi}]"
                     })
-            else:
+            elif entry_check == "ok":
                 entry_check = "no_bar"
 
             if exit_bar:
                 lo, hi = exit_bar["low"], exit_bar["high"]
                 if t["exit"] < lo * 0.995 or t["exit"] > hi * 1.005:
-                    exit_check = "out_of_range"
+                    if exit_check == "ok":
+                        exit_check = "out_of_range"
                     price_warnings.append({
                         "row": t["_row"], "contract": t["contract"],
                         "type": "exit", "price": t["exit"],
                         "date": t["exit_date"], "low": lo, "high": hi,
                         "msg": f"平仓价 {t['exit']} 超出当日区间 [{lo}, {hi}]"
                     })
-            else:
+            elif exit_check == "ok":
                 exit_check = "no_bar"
 
         # 检测"每次都买在最低、卖在最高"异常
@@ -446,6 +528,36 @@ def run_audit(trades: list[dict], overrides: dict | None = None) -> dict:
         checks.append({"name": "成交价真实性", "status": "不通过",
                        "evidence": f"{n_out} 笔成交价超出当日价格区间，可能存在虚构成交。"})
 
+    # 涨跌停校验
+    n_limit = len(limit_violations)
+    if n_limit == 0:
+        checks.append({"name": "涨跌停合规", "status": "通过",
+                       "evidence": "所有成交价均在当日涨跌停范围内。"})
+    else:
+        checks.append({"name": "涨跌停合规", "status": "不通过",
+                       "evidence": f"{n_limit} 笔成交价超出涨跌停限制，不可能在真实市场成交。"})
+
+    # 交易日历校验
+    n_non_trading = len(non_trading_day)
+    if n_non_trading == 0:
+        checks.append({"name": "交易日历", "status": "通过",
+                       "evidence": "所有成交日期均为有效交易日。"})
+    else:
+        checks.append({"name": "交易日历", "status": "不通过",
+                       "evidence": f"{n_non_trading} 笔成交发生在非交易日（周末/节假日），数据可能有误。"})
+
+    # 成交量异常
+    n_low_vol = len(low_volume_trades)
+    if n_low_vol == 0:
+        checks.append({"name": "成交量合理性", "status": "通过",
+                       "evidence": "成交量数据正常，无异常零成交量记录。"})
+    elif n_low_vol <= 2:
+        checks.append({"name": "成交量合理性", "status": "警告",
+                       "evidence": f"{n_low_vol} 笔成交对应日期成交量为零或极低，可能数据缺失。"})
+    else:
+        checks.append({"name": "成交量合理性", "status": "警告",
+                       "evidence": f"{n_low_vol} 笔成交对应日期成交量为零，行情数据可能不完整。"})
+
     # 完美时机检测
     if len(impossible_trades) == 0:
         checks.append({"name": "完美时机检测", "status": "通过",
@@ -499,7 +611,7 @@ def run_audit(trades: list[dict], overrides: dict | None = None) -> dict:
     warn_items = [c for c in checks if c["status"] == "警告"]
     if fail_items:
         verdict = "不通过"
-    elif len(warn_items) >= 2:
+    elif len(warn_items) >= 3:
         verdict = "需谨慎"
     else:
         verdict = "通过"
@@ -517,6 +629,173 @@ def run_audit(trades: list[dict], overrides: dict | None = None) -> dict:
         "price_warnings": price_warnings,
         "cost_warnings": cost_warnings,
         "impossible_trades": impossible_trades,
+        "limit_violations": limit_violations,
+        "non_trading_day": non_trading_day,
+        "low_volume_trades": low_volume_trades,
         "trades": results,
         "equity_series": equity_series[-500:],  # 最多返回 500 个点
+    }
+
+
+# ───────────────────────── 信号一致性校验 ─────────────────────────
+def compare_with_strategy(trades: list[dict], strategy_mode: int, strategy_params: list[str],
+                          symbol: str, exchange: str, uid: int) -> dict:
+    """
+    将用户成交记录与策略模板信号进行对比。
+    调用 C++ 引擎重跑策略，提取信号序列，与 CSV 成交对比。
+    """
+    try:
+        import _checkup as engine
+    except ImportError:
+        return {"error": "计算引擎未就绪，无法进行信号一致性校验"}
+
+    if engine is None:
+        return {"error": "计算引擎未就绪"}
+
+    # 1. 确定回测区间（覆盖所有成交日期）
+    dates = sorted(set(t["entry_date"] for t in trades) | set(t["exit_date"] for t in trades))
+    if not dates:
+        return {"error": "没有有效日期"}
+
+    start_date = dates[0]
+    end_date = dates[-1]
+
+    # 2. 构造回测请求
+    query = {
+        "mode": strategy_mode,
+        "symbol": symbol,
+        "contract": "",  # 使用主连
+        "start": start_date,
+        "end": end_date,
+        "params": strategy_params,
+        "exchange": exchange,
+    }
+
+    costs = {
+        "capital": 100000,
+        "lots": 1,
+        "slippage_ticks": 1,
+    }
+
+    # 3. 运行回测（只需要信号，不需要完整报告）
+    try:
+        result = engine.run(query, costs, False, uid)
+    except Exception as e:
+        return {"error": f"策略回测失败：{e}"}
+
+    # 4. 提取策略信号（从交易记录反推）
+    strategy_trades = result.get("trades", [])
+    # 转换为 {date: direction} 的信号映射
+    strategy_signals: dict[str, int] = {}
+    for t in strategy_trades:
+        # entry_time/exit_time 格式为 "YYYYMMDD" 或 "YYYY-MM-DD HH:MM:SS"
+        entry_raw = str(t.get("entry_time", ""))
+        exit_raw = str(t.get("exit_time", ""))
+        # 提取日期部分（前8位数字）
+        entry_date = "".join(c for c in entry_raw if c.isdigit())[:8]
+        exit_date = "".join(c for c in exit_raw if c.isdigit())[:8]
+        direction = t.get("direction", 0)
+        if direction != 0:
+            if entry_date:
+                strategy_signals[entry_date] = direction
+            if exit_date:
+                strategy_signals[exit_date] = -direction  # 平仓信号
+
+    # 5. 对比用户成交与策略信号
+    comparisons = []
+    matched = 0
+    missed_signals = []   # 策略有信号但用户没做
+    extra_trades = []     # 用户做了但策略没发信号
+    direction_mismatch = []  # 方向不一致
+
+    # 用户成交按日期分组
+    user_by_date: dict[str, list[dict]] = {}
+    for t in trades:
+        for d in [t["entry_date"], t["exit_date"]]:
+            if d not in user_by_date:
+                user_by_date[d] = []
+            user_by_date[d].append(t)
+
+    # 检查策略信号是否被用户执行
+    for date, sig_dir in sorted(strategy_signals.items()):
+        user_trades = user_by_date.get(date, [])
+        if not user_trades:
+            missed_signals.append({
+                "date": date,
+                "strategy_direction": sig_dir,
+                "msg": f"策略在 {date} 发出{'做多' if sig_dir > 0 else '做空'}信号，但你没有对应成交"
+            })
+        else:
+            # 检查方向是否一致
+            user_dirs = {t["direction"] for t in user_trades}
+            if sig_dir not in user_dirs:
+                direction_mismatch.append({
+                    "date": date,
+                    "strategy_direction": sig_dir,
+                    "user_directions": list(user_dirs),
+                    "msg": f"策略在 {date} 发出{'做多' if sig_dir > 0 else '做空'}信号，你的成交方向不一致"
+                })
+            else:
+                matched += 1
+
+    # 检查用户成交是否有策略信号支撑
+    for date, user_list in sorted(user_by_date.items()):
+        if date not in strategy_signals:
+            for t in user_list:
+                extra_trades.append({
+                    "row": t["_row"],
+                    "date": date,
+                    "contract": t["contract"],
+                    "direction": t["direction"],
+                    "msg": f"第 {t['_row']} 行成交在 {date}，但策略没有发出对应信号"
+                })
+
+    # 6. 计算一致性指标
+    total_strategy_signals = len(strategy_signals)
+    consistency_rate = matched / max(total_strategy_signals, 1)
+
+    # 7. 生成检查项
+    checks = []
+    if not missed_signals and not extra_trades and not direction_mismatch:
+        checks.append({
+            "name": "信号一致性",
+            "status": "通过",
+            "evidence": f"你的 {len(trades)} 笔成交与策略信号高度一致（{matched}/{total_strategy_signals} 个信号被执行）。"
+        })
+    elif len(missed_signals) + len(extra_trades) + len(direction_mismatch) <= 3:
+        checks.append({
+            "name": "信号一致性",
+            "status": "警告",
+            "evidence": f"发现 {len(missed_signals)} 个遗漏信号、{len(extra_trades)} 个额外成交、{len(direction_mismatch)} 个方向不一致。可能存在手动干预或执行延迟。"
+        })
+    else:
+        checks.append({
+            "name": "信号一致性",
+            "status": "不通过",
+            "evidence": f"信号一致性较低：{len(missed_signals)} 个遗漏、{len(extra_trades)} 个额外、{len(direction_mismatch)} 个方向不一致。你的实际交易可能与策略逻辑有较大偏差。"
+        })
+
+    # 7. 获取策略名称（从 catalog）
+    strategy_name = f"策略#{strategy_mode}"
+    try:
+        catalog = engine.catalog()
+        strategies = catalog.get("strategies", [])
+        for s in strategies:
+            if s.get("mode") == strategy_mode:
+                strategy_name = s.get("name", strategy_name)
+                break
+    except Exception:
+        pass
+
+    return {
+        "strategy_mode": strategy_mode,
+        "strategy_name": strategy_name,
+        "date_range": f"{start_date} ~ {end_date}",
+        "total_signals": total_strategy_signals,
+        "matched_signals": matched,
+        "consistency_rate": round(consistency_rate, 4),
+        "missed_signals": missed_signals,
+        "extra_trades": extra_trades,
+        "direction_mismatch": direction_mismatch,
+        "checks": checks,
     }
