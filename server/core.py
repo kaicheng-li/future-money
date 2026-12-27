@@ -1,7 +1,7 @@
 """会员/额度核心业务逻辑。所有"能不能用、还剩几次"的判断只在这里发生。"""
 import hashlib, hmac, os, re, secrets, time
 import bcrypt
-import db
+import db, cache
 
 YEAR = 365 * 86400
 PLAN_PRICE = float(os.environ.get("PLAN_PRICE", 500))
@@ -44,7 +44,7 @@ def send_code(phone, purpose):
         day = c.execute("SELECT COUNT(*) n FROM sms_log WHERE phone=? AND created_at>?", (phone, t - 86400)).fetchone()["n"]
         if day >= 10: raise ApiError("sms_limit", "今日验证码次数已达上限", 429)
         code = f"{secrets.randbelow(10**6):06d}"
-        c.execute("INSERT OR REPLACE INTO sms_codes VALUES(?,?,?,?,0,?)", (phone, purpose, _h(code), t + 300, t))
+        c.execute("INSERT INTO sms_codes(phone,purpose,code_hash,expires_at,attempts,created_at) VALUES(?,?,?,?,0,?) ON CONFLICT (phone,purpose) DO UPDATE SET code_hash=EXCLUDED.code_hash, expires_at=EXCLUDED.expires_at, attempts=0, created_at=EXCLUDED.created_at", (phone, purpose, _h(code), t + 300, t))
         c.execute("INSERT INTO sms_log VALUES(?,?)", (phone, t))
     _deliver_sms(phone, code, purpose)
 
@@ -98,7 +98,7 @@ def register(phone, code, password, invite_code, device_id):
     invite_code = (invite_code or "").strip().upper()
     with db.tx() as c:
         if not check_code(c, phone, "register", code):
-            c.execute("COMMIT"); c.execute("BEGIN IMMEDIATE")      # 保留错误计数
+            c.execute("COMMIT"); c.execute("BEGIN" if db.is_pg() else "BEGIN IMMEDIATE")      # 保留错误计数
             raise ApiError("bad_code", "验证码错误或已过期")
         if c.execute("SELECT 1 FROM users WHERE phone=?", (phone,)).fetchone(): raise ApiError("phone_exists", "该手机号已注册")
         inviter = None
@@ -107,9 +107,8 @@ def register(phone, code, password, invite_code, device_id):
             if not inviter: raise ApiError("bad_invite", "邀请码无效")
         device_seen = c.execute("SELECT 1 FROM devices WHERE device_id=?", (device_id,)).fetchone() is not None
         t = now()
-        cur = c.execute("INSERT INTO users(phone,password_hash,invite_code,invited_by,created_at) VALUES(?,?,?,?,?)",
+        uid = db.insert_returning_id(c, "INSERT INTO users(phone,password_hash,invite_code,invited_by,created_at) VALUES(?,?,?,?,?)",
                         (phone, _hash_pw(password), _new_invite_code(c), inviter["id"] if inviter else None, t))
-        uid = cur.lastrowid
         _touch_device(c, uid, device_id)
         reward_info = None
         if inviter:
@@ -140,7 +139,7 @@ def login(phone, password, device_id):
         if not _check_pw(password or "", u["password_hash"]):
             fc = u["fail_count"] + 1
             c.execute("UPDATE users SET fail_count=?, locked_until=? WHERE id=?", (0 if fc >= 5 else fc, t + 900 if fc >= 5 else 0, u["id"]))
-            c.execute("COMMIT"); c.execute("BEGIN IMMEDIATE")
+            c.execute("COMMIT"); c.execute("BEGIN" if db.is_pg() else "BEGIN IMMEDIATE")
             raise ApiError("bad_credentials", "手机号或密码错误", 401)
         if u["status"] != "active": raise ApiError("banned", "账号已被停用,请联系管理员", 403)
         c.execute("UPDATE users SET fail_count=0, locked_until=0 WHERE id=?", (u["id"],))
@@ -151,27 +150,43 @@ def reset_password(phone, code, new_password):
     _check_password_strength(new_password)
     with db.tx() as c:
         if not check_code(c, phone, "reset", code):
-            c.execute("COMMIT"); c.execute("BEGIN IMMEDIATE")
+            c.execute("COMMIT"); c.execute("BEGIN" if db.is_pg() else "BEGIN IMMEDIATE")
             raise ApiError("bad_code", "验证码错误或已过期")
         c.execute("UPDATE users SET password_hash=?, fail_count=0, locked_until=0 WHERE phone=?", (_hash_pw(new_password), phone))
         c.execute("DELETE FROM sessions WHERE user_id=(SELECT id FROM users WHERE phone=?)", (phone,))
 
 def user_from_token(token):
     if not token: raise ApiError("unauthorized", "请先登录", 401)
+    th = _h(token)
+    cached = cache.get_json(f"sc:sess:{th}")
+    if cached is not None:
+        if cached.get("expires_at", 0) > now():
+            if cached.get("status") != "active": raise ApiError("banned", "账号已被停用", 403)
+            return cached
+        cache.delete(f"sc:sess:{th}")
     c = db.conn()
     row = c.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?",
-                    (_h(token), now())).fetchone()
+                    (th, now())).fetchone()
     if not row: raise ApiError("unauthorized", "登录已失效,请重新登录", 401)
     if row["status"] != "active": raise ApiError("banned", "账号已被停用", 403)
-    return row
+    user_dict = dict(row)
+    cache.set_json(f"sc:sess:{th}", {k: user_dict[k] for k in ("id", "phone", "role", "status", "invite_code")}, ttl=60)
+    # store expires_at for cached validation
+    user_dict_cached = {k: user_dict[k] for k in ("id", "phone", "role", "status", "invite_code")}
+    user_dict_cached["expires_at"] = now() + 60
+    cache.set_json(f"sc:sess:{th}", user_dict_cached, ttl=60)
+    return user_dict
 
-def logout(token): db.conn().execute("DELETE FROM sessions WHERE token_hash=?", (_h(token),))
+def logout(token):
+    th = _h(token)
+    cache.delete(f"sc:sess:{th}")
+    db.conn().execute("DELETE FROM sessions WHERE token_hash=?", (th,))
 
 # ---------------- 额度 ----------------
 def _add_grant(c, user_id, source, qty, expires_at, ref=None, start=None):
     t = start or now()
-    gid = c.execute("INSERT INTO grants(user_id,source,quota_total,quota_remaining,start_at,expires_at) VALUES(?,?,?,?,?,?)",
-                    (user_id, source, qty, qty, t, expires_at)).lastrowid
+    gid = db.insert_returning_id(c, "INSERT INTO grants(user_id,source,quota_total,quota_remaining,start_at,expires_at) VALUES(?,?,?,?,?,?)",
+                    (user_id, source, qty, qty, t, expires_at))
     c.execute("INSERT INTO ledger(user_id,grant_id,delta,reason,ref,created_at) VALUES(?,?,?,?,?,?)",
               (user_id, gid, qty, source if source != "purchase" else "purchase", ref, now()))
     return gid
@@ -195,8 +210,10 @@ def _refund_run(c, r):
 def reserve(user_id):
     with db.tx() as c:
         _sweep(c, user_id)
-        g = c.execute("SELECT * FROM grants WHERE user_id=? AND quota_remaining>0 AND expires_at>? ORDER BY expires_at ASC, id ASC LIMIT 1",
-                      (user_id, now())).fetchone()
+        sql = "SELECT * FROM grants WHERE user_id=? AND quota_remaining>0 AND expires_at>? ORDER BY expires_at ASC, id ASC LIMIT 1"
+        if db.is_pg():
+            sql += " FOR UPDATE"
+        g = c.execute(sql, (user_id, now())).fetchone()
         if not g: raise ApiError("no_quota", "剩余次数不足或会员已到期,请续费", 402)
         c.execute("UPDATE grants SET quota_remaining=quota_remaining-1 WHERE id=?", (g["id"],))
         token = secrets.token_urlsafe(18)

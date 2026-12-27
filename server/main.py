@@ -1,11 +1,12 @@
 """工作台与会员API。项目根目录运行 bash start-web.sh。"""
+import logging
 import os
 from contextlib import asynccontextmanager
 from typing import Optional
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
-import core, db, v1, tasks
+import core, db, v1, tasks, cache
 
 @asynccontextmanager
 async def lifespan(app):
@@ -22,6 +23,11 @@ HERE = os.path.dirname(__file__)
 @app.exception_handler(core.ApiError)
 async def api_error(_, e: core.ApiError):
     return JSONResponse({"ok": False, "code": e.code, "message": e.msg}, status_code=e.status)
+
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, e: Exception):
+    logging.getLogger("futuretools").exception("unhandled error: %s %s", request.method, request.url.path)
+    return JSONResponse({"ok": False, "code": "server_error", "message": "服务内部错误，请稍后重试"}, status_code=500)
 
 def bearer(authorization: Optional[str] = Header(None)):
     return authorization[7:] if authorization and authorization.startswith("Bearer ") else None
@@ -118,15 +124,15 @@ def a_reset(uid: int, a=Depends(admin_user)): core.admin_reset_devices(a["id"], 
 @app.get("/admin/stats")
 def a_stats(a=Depends(admin_user)):
     c = db.conn(); t = core.now()
-    one = lambda q, *p: c.execute(q, p).fetchone()[0]
-    return {"ok": True, "users": one("SELECT COUNT(*) FROM users WHERE role='user'"),
-            "members": one("SELECT COUNT(DISTINCT user_id) FROM grants WHERE source='purchase' AND expires_at>? AND quota_remaining>0", t),
-            "revenue": one("SELECT COALESCE(SUM(amount),0) FROM payments"),
-            "runs_today": one("SELECT COUNT(*) FROM ledger WHERE reason='run' AND created_at>?", t - t % 86400),
-            "new_today": one("SELECT COUNT(*) FROM users WHERE created_at>?", t - 86400),
-            "v1_members": one("SELECT COUNT(DISTINCT user_id) FROM v1_entitlements WHERE expires_at>?", t),
-            "v1_trials": one("SELECT COUNT(DISTINCT user_id) FROM v1_entitlements WHERE plan='trial' AND expires_at>? AND reports>0", t),
-            "v1_runs_today": one("SELECT COUNT(*) FROM v1_runs WHERE state!='refunded' AND created_at>?", t - t % 86400)}
+    one = lambda q, *p: c.execute(q, p).fetchone()["n"]
+    return {"ok": True, "users": one("SELECT COUNT(*) AS n FROM users WHERE role='user'"),
+            "members": one("SELECT COUNT(DISTINCT user_id) AS n FROM grants WHERE source='purchase' AND expires_at>? AND quota_remaining>0", t),
+            "revenue": one("SELECT COALESCE(SUM(amount),0) AS n FROM payments"),
+            "runs_today": one("SELECT COUNT(*) AS n FROM ledger WHERE reason='run' AND created_at>?", t - t % 86400),
+            "new_today": one("SELECT COUNT(*) AS n FROM users WHERE created_at>?", t - t % 86400),
+            "v1_members": one("SELECT COUNT(DISTINCT user_id) AS n FROM v1_entitlements WHERE expires_at>?", t),
+            "v1_trials": one("SELECT COUNT(DISTINCT user_id) AS n FROM v1_entitlements WHERE plan='trial' AND expires_at>? AND reports>0", t),
+            "v1_runs_today": one("SELECT COUNT(*) AS n FROM v1_runs WHERE state!='refunded' AND created_at>?", t - t % 86400)}
 
 @app.get("/admin/audit")
 def a_audit(a=Depends(admin_user)):
@@ -173,7 +179,12 @@ def v1_confirm(oid: str, r: V1ConfirmReq, a=Depends(admin_user)): return {"ok": 
 @app.post("/admin/v1/orders/{oid}/refund_confirmed")
 def v1_refund_confirmed(oid: str, a=Depends(admin_user)): return {"ok": True, **v1.refund_order(oid)}
 @app.get("/healthz")
-def healthz(): db.conn().execute("SELECT 1"); return {"ok": True}
+def healthz():
+    db.conn().execute("SELECT 1")
+    redis_ok = cache.ping()
+    if not redis_ok:
+        raise core.ApiError("redis_down", "Redis连接异常", 503)
+    return {"ok": True, "db": "postgres" if db.is_pg() else "sqlite", "redis": cache.enabled()}
 
 @app.get("/v1/me")
 def v1_me(u=Depends(current_user)):

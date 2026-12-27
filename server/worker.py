@@ -49,6 +49,7 @@ def install_signals(state):
 
 
 def consume(owner_token):
+    import cache
     import db
     import v1
     import tasks
@@ -65,7 +66,7 @@ def consume(owner_token):
         while not state.requested:
             record = tasks.claim(owner)
             if not record:
-                time.sleep(.25)
+                cache.wait_for_work(timeout=1.0)
                 continue
             heartbeat_stop = threading.Event()
             thread = threading.Thread(target=heartbeat, args=(heartbeat_stop, record["id"], owner), daemon=True)

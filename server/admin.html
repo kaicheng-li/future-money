@@ -38,8 +38,12 @@ async function dash(){
   <div class="stats" id="st"></div><div class="card" style="margin-top:16px"><h3>创建试用账户</h3><p class="muted">直接创建登录账号（无需短信验证）并开通限时试用。试用期内可使用全部功能；报告份数填 -1 表示不限份数。</p>
   <div class="row"><input id="new-phone" placeholder="手机号" style="width:150px"><input id="new-pw" type="text" placeholder="登录密码（6~64位）" style="width:170px"><label>报告份数 <input id="new-reports" type="number" min="-1" max="100" value="3" style="width:75px"></label><label>有效天数 <input id="new-days" type="number" min="1" max="90" value="7" style="width:75px"></label><input id="new-reason" placeholder="原因，如首批体验客户" style="flex:1"><button id="new-submit" onclick="createTrialUser()">创建试用账户</button></div></div><div class="card" style="margin-top:16px"><div class="row"><input id="q" placeholder="搜索手机号 / 邀请码" style="width:260px" onkeydown="if(event.key==='Enter')load()"><button onclick="load()">搜索</button></div>
   <table><thead><tr><th>ID</th><th>手机号</th><th>身份</th><th>V1报告剩余</th><th>V1权限 / 到期</th><th>邀请码</th><th>最近登录</th></tr></thead><tbody id="tb"></tbody></table></div><div id="detail"></div></main>`;
-  const s=await api('/admin/stats');$('#st').innerHTML=[['用户总数',s.users],['有效V1账户',s.v1_members],['可用试用账户',s.v1_trials],['今日V1运行',s.v1_runs_today],['24h 新增',s.new_today]].map(x=>`<div><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');load()}
-async function load(){const j=await api('/admin/users?q='+encodeURIComponent($('#q').value||''));
+  await load();
+  try{
+    const s=await api('/admin/stats');
+    $('#st').innerHTML=[['用户总数',s.users],['有效V1账户',s.v1_members],['可用试用账户',s.v1_trials],['今日V1运行',s.v1_runs_today],['24h 新增',s.new_today]].map(x=>`<div><b>${x[1]}</b><span>${x[0]}</span></div>`).join('');
+  }catch(e){$('#st').innerHTML=`<div class="card muted">统计加载失败：${esc(e&&e.message||e)}</div>`}}
+async function load(){let j;try{j=await api('/admin/users?q='+encodeURIComponent($('#q').value||''))}catch(e){$('#tb').innerHTML=`<tr><td colspan=7 class="muted">${esc(e&&e.message||'加载失败')}</td></tr>`;return}
   $('#tb').innerHTML=j.users.map(u=>`<tr class="u" onclick="open_(${u.id})"><td>${u.id}</td><td>${esc(u.phone)} ${u.status==='banned'?'<span class="tag b">已停用</span>':''}</td><td>${u.role==='admin'?'管理员':'用户'}</td><td><b>${u.v1.remaining<0?'不限':u.v1.remaining}</b></td><td>${({admin:'管理员权限',paid:'正式套餐',trial:'限时试用',free:'免费基础'})[u.v1.access_kind]} · ${u.v1.access_kind==='admin'?'长期有效':day(u.v1.expires_at)}</td><td>${u.invite_code}</td><td>${fmt(u.last_login_at)}</td></tr>`).join('')||'<tr><td colspan=7 class="muted">无结果</td></tr>'}
 async function open_(id){cur=id;trialRequestId=rid();const u=await api('/admin/users/'+id);
   $('#detail').innerHTML=`<div class="card"><h3>用户 ${esc(u.phone)} · V1报告剩余 <span style="color:var(--p)">${u.v1.remaining<0?'不限':u.v1.remaining}</span> 份 · ${({admin:'管理员权限',paid:'正式套餐',trial:'限时试用',free:'免费基础'})[u.v1.access_kind]}</h3>

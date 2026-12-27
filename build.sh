@@ -25,3 +25,7 @@ if not header.is_file():
 PY
 .venv/bin/python -m pip install -r requirements-web.txt
 .venv/bin/python -m pip install --no-cache-dir --force-reinstall --no-deps .
+
+if [[ -f web-next/package.json ]] && command -v npm >/dev/null 2>&1; then
+    (cd web-next && npm ci && npm run build)
+fi

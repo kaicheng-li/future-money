@@ -1,4 +1,5 @@
 """Local browser workbench. The C++ engine and existing membership rules are reused."""
+import asyncio
 import csv
 import io
 import json
@@ -9,9 +10,9 @@ import threading
 import time
 from pathlib import Path
 from fastapi import APIRouter, Request, Body
-from fastapi.responses import FileResponse, Response, JSONResponse
+from fastapi.responses import FileResponse, Response, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-import core, db, v1, tasks
+import cache, core, db, v1, tasks
 from workbench_runtime import DATA
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,7 +59,7 @@ def catalog(uid):
 def account(uid):
     result = core.summary(uid)
     rights = v1.access(uid)
-    used = db.conn().execute("SELECT COUNT(*) FROM v1_runs WHERE user_id=? AND kind='basic' AND period=? AND state!='refunded'", (uid,v1.period())).fetchone()[0]
+    used = db.conn().execute("SELECT COUNT(*) AS n FROM v1_runs WHERE user_id=? AND kind='basic' AND period=? AND state!='refunded'", (uid,v1.period())).fetchone()["n"]
     result.update(remaining=rights["remaining"], free_remaining=None if rights["unlimited_basic"] else max(0,3-used),
                   member_expires_at=rights["expires_at"], access_kind=rights["access_kind"],
                   is_admin=rights["access_kind"]=="admin", is_member=rights["access_kind"] in ("admin","paid","trial"),
@@ -130,6 +131,7 @@ def run_job(job_id, uid, params, worker_id):
             else:
                 v1.finish(uid, job_id, True, connection=connection)
             tasks.complete(connection, job_id, result, worker_id)
+        cache.publish_job_event(job_id, "done", result={"id": job_id, "full": full, "verdict": result.get("verdict"), "report": result.get("report")})
     except tasks.LeaseLost:
         return
     except Exception as error:
@@ -141,8 +143,8 @@ def run_job(job_id, uid, params, worker_id):
             run = connection.execute("SELECT token FROM v1_runs WHERE token=? AND user_id=?", (job_id, uid)).fetchone()
             if run:
                 v1.finish(uid, job_id, False, connection=connection)
-            connection.execute("UPDATE workbench_jobs SET stage='failed',error=?,worker_id=NULL,lease_until=0,updated_at=? WHERE id=?",
-                               (str(error), time.time(), job_id))
+            tasks.fail(connection, job_id, str(error))
+        cache.publish_job_event(job_id, "failed", error=str(error))
     finally:
         db.close()
 
@@ -187,8 +189,15 @@ def rpc(request: Request, body: dict = Body(...)):
             write(folder(uid)/"contracts.json",values)
         data=catalog(uid)["contracts"]
     elif method=="history.list":data=history(uid)
+    elif method=="history.summaries":
+        limit=min(int(p.get("limit",20)),100); offset=max(int(p.get("offset",0)),0)
+        symbol=p.get("symbol") or None; mode=p.get("mode")
+        data=tasks.summaries(uid,limit=limit,offset=offset,symbol=symbol,mode=mode)
     elif method=="history.get":
-        data=next((r for r in history(uid) if r["id"]==p["id"]),None)
+        row=tasks.get(uid,p["id"])
+        if row and row.get("result"):data=json.loads(row["result"])
+        else:
+            data=next((r for r in history(uid) if r["id"]==p["id"]),None)
         if not data:raise core.ApiError("no_run","运行记录不存在",404)
     elif method=="backtest.run":
         native()
@@ -213,6 +222,60 @@ def job(jid:str,request:Request):
     if record["error"]:result["error"]=record["error"]
     return result
 
+@router.get("/api/jobs/{jid}/events")
+async def job_events(jid:str,request:Request):
+    uid=user(request)["id"]
+    record=tasks.get(uid,jid)
+    if not record:raise core.ApiError("no_run","运行任务不存在",404)
+
+    stage_rank={"queued":0,"reserving":1,"running":2,"computed":3,"registering":4,"done":5,"failed":5}
+
+    def event_payload(rec):
+        payload={"id":jid,"stage":rec["stage"]}
+        if rec.get("error"):payload["error"]=rec["error"]
+        if rec["stage"]=="done" and rec.get("result"):
+            res=json.loads(rec["result"])
+            payload["result"]={"id":jid,"full":bool(res.get("full")),"verdict":res.get("verdict"),"report":res.get("report")}
+        return payload
+
+    async def event_stream():
+        pubsub=None
+        if cache.enabled() and record["stage"] not in ("done","failed"):
+            try:pubsub=await cache.open_job_subscription(jid)
+            except Exception:pubsub=None
+        try:
+            current=tasks.get(uid,jid) or record
+            known=current["stage"]
+            yield f"data: {json.dumps(event_payload(current), ensure_ascii=False)}\n\n"
+            if known in ("done","failed"):return
+            if pubsub is not None:
+                async for raw in cache.iter_job_events(pubsub):
+                    if await request.is_disconnected():break
+                    if raw is None:
+                        yield ": ping\n\n"
+                        continue
+                    try:parsed=json.loads(raw)
+                    except Exception:continue
+                    stage=parsed.get("stage")
+                    if stage!="failed" and stage_rank.get(stage,-1)<=stage_rank.get(known,-1):
+                        continue   # snapshot/duplicate already ahead of this event; never move backwards
+                    known=stage or known
+                    yield f"data: {raw}\n\n"
+                    if stage in ("done","failed"):break
+            else:
+                while not await request.is_disconnected():
+                    await asyncio.sleep(0.5)
+                    cur=tasks.get(uid,jid)
+                    if not cur:break
+                    if cur["stage"]!=known or cur["stage"] in ("done","failed"):
+                        known=cur["stage"]
+                        yield f"data: {json.dumps(event_payload(cur), ensure_ascii=False)}\n\n"
+                        if known in ("done","failed"):break
+        finally:
+            if pubsub is not None:await cache.close_job_subscription(pubsub)
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
+
 @router.get("/api/reports/{rid}")
 def report_file(rid:str,request:Request,download:bool=False):
     uid=user(request)["id"]
@@ -229,6 +292,19 @@ def export_csv(rid:str,request:Request):
 
 def install(app):
     app.include_router(router)
-    app.mount("/assets",StaticFiles(directory=ROOT/"web"),name="web-assets")
+    dist_dir=ROOT/"web-next"/"dist"
+    use_next=(dist_dir/"index.html").exists()
+    assets_dir=(dist_dir/"assets") if use_next else (ROOT/"web")
+    index_file=(dist_dir/"index.html") if use_next else (ROOT/"web"/"index.html")
+    app.mount("/assets",StaticFiles(directory=assets_dir),name="web-assets")
+    csp="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src 'self'"
     @app.get("/")
-    def index():return FileResponse(ROOT/"web"/"index.html",headers={"Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src 'self'"})
+    def index():return FileResponse(index_file,headers={"Content-Security-Policy":csp})
+    if use_next:
+        @app.get("/{spa_path:path}")
+        def spa_fallback(spa_path:str):
+            if spa_path.startswith(("api/","auth/","v1/","admin","verify/","health","me","quota/")):
+                raise core.ApiError("not_found","接口不存在",404)
+            candidate=dist_dir/spa_path
+            if candidate.is_file():return FileResponse(candidate)
+            return FileResponse(index_file,headers={"Content-Security-Policy":csp})

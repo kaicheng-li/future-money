@@ -7,7 +7,7 @@ from datetime import datetime, timezone, timedelta
 import db
 import core
 
-SCHEMA = """
+SCHEMA_SQLITE = """
 CREATE TABLE IF NOT EXISTS v1_reports(
  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, payload TEXT NOT NULL,
  hash TEXT NOT NULL, engine TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -23,7 +23,26 @@ CREATE TABLE IF NOT EXISTS v1_orders(
  created_at INTEGER NOT NULL);
 """
 
-def init(): db.conn().executescript(SCHEMA)
+SCHEMA_PG = """
+CREATE TABLE IF NOT EXISTS v1_reports(
+ id TEXT PRIMARY KEY, user_id BIGINT NOT NULL, payload TEXT NOT NULL,
+ hash TEXT NOT NULL, engine TEXT NOT NULL, created_at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_v1_reports_user ON v1_reports(user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS v1_entitlements(
+ id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, plan TEXT NOT NULL,
+ reports INTEGER NOT NULL, expires_at BIGINT NOT NULL, order_id TEXT UNIQUE);
+CREATE INDEX IF NOT EXISTS ix_v1_entitlements_user ON v1_entitlements(user_id, expires_at);
+CREATE TABLE IF NOT EXISTS v1_runs(
+ token TEXT PRIMARY KEY, user_id BIGINT NOT NULL, kind TEXT NOT NULL,
+ entitlement_id BIGINT, state TEXT NOT NULL, period TEXT NOT NULL, created_at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_v1_runs_user_period ON v1_runs(user_id, kind, period);
+CREATE TABLE IF NOT EXISTS v1_orders(
+ id TEXT PRIMARY KEY, user_id BIGINT NOT NULL, plan TEXT NOT NULL,
+ amount INTEGER NOT NULL, state TEXT NOT NULL, provider_ref TEXT UNIQUE,
+ created_at BIGINT NOT NULL);
+"""
+
+def init(): db.conn().executescript(SCHEMA_PG if db.is_pg() else SCHEMA_SQLITE)
 
 def plans():
     # Integer fen; an unset price disables checkout rather than choosing a price.
@@ -87,9 +106,8 @@ def create_trial_user(admin_id, phone, password, reports, days, reason, request_
             return {"user_id": user["id"], "phone": user["phone"], **access(user["id"])}
         if c.execute("SELECT 1 FROM users WHERE phone=?", (phone,)).fetchone():
             raise core.ApiError("phone_exists", "该手机号已注册", 409)
-        cur = c.execute("INSERT INTO users(phone,password_hash,invite_code,role,created_at) VALUES(?,?,?,'user',?)",
+        uid = db.insert_returning_id(c, "INSERT INTO users(phone,password_hash,invite_code,role,created_at) VALUES(?,?,?,'user',?)",
                         (phone, core._hash_pw(password), core._new_invite_code(c), core.now()))
-        uid = cur.lastrowid
         c.execute("INSERT INTO v1_entitlements(user_id,plan,reports,expires_at,order_id) VALUES(?,?,?,?,?)",
                   (uid, "trial", reports, core.now() + days * 86400, ref))
         core._audit(c, admin_id, "v1_trial_user_create", uid, f"phone={phone} reports={reports} days={days} reason={reason}")
@@ -116,11 +134,14 @@ def reserve(uid, kind, token=None):
                 return {"run_token": token}
         user = c.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()
         is_admin = user is not None and user["role"] == "admin"
-        paid = c.execute("SELECT * FROM v1_entitlements WHERE user_id=? AND expires_at>? ORDER BY expires_at,id", (uid, core.now())).fetchall()
+        sql = "SELECT * FROM v1_entitlements WHERE user_id=? AND expires_at>? ORDER BY expires_at,id"
+        if db.is_pg():
+            sql += " FOR UPDATE"
+        paid = c.execute(sql, (uid, core.now())).fetchall()
         g = next((g for g in paid if g["reports"] != 0), None)
         if kind == "report" and not is_admin and not g: raise core.ApiError("no_quota", "完整体检需要单份报告或个人/专业套餐", 402)
         if kind == "basic" and not is_admin and not paid:
-            used = c.execute("SELECT COUNT(*) FROM v1_runs WHERE user_id=? AND kind='basic' AND period=? AND state!='refunded'", (uid, period())).fetchone()[0]
+            used = c.execute("SELECT COUNT(*) AS n FROM v1_runs WHERE user_id=? AND kind='basic' AND period=? AND state!='refunded'", (uid, period())).fetchone()["n"]
             if used >= 3: raise core.ApiError("no_quota", "本月3次免费基础回测已用完", 402)
         gid = g["id"] if not is_admin and g and kind == "report" else None
         if gid and g["reports"] > 0: c.execute("UPDATE v1_entitlements SET reports=reports-1 WHERE id=?", (gid,))

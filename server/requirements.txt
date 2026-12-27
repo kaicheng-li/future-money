@@ -2,3 +2,6 @@ fastapi>=0.110
 uvicorn>=0.29
 bcrypt>=3.2
 httpx>=0.27   # 短信服务HTTP调用
+psycopg[binary]>=3.1
+psycopg-pool>=3.2
+redis>=5.0
