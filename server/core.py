@@ -13,6 +13,14 @@ RESERVE_TIMEOUT = int(os.environ.get("RESERVE_TIMEOUT", 1800))        # 预扣�
 SMS_MODE = os.environ.get("SMS_MODE", "webhook")
 SESSION_TTL = 30 * 86400
 PHONE_RE = re.compile(r"^1\d{10}$")
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+$")
+
+def normalize_account(value):
+    value = (value or "").strip()
+    return value.lower() if "@" in value else value
+
+def valid_account(value):
+    return bool(PHONE_RE.match(value or "") or EMAIL_RE.match(value or ""))
 
 class ApiError(Exception):
     def __init__(self, code, msg, status=400):
@@ -91,16 +99,14 @@ def _new_session(c, user_id, device_id):
     c.execute("UPDATE users SET last_login_at=? WHERE id=?", (t, user_id))
     return token
 
-def register(phone, code, password, invite_code, device_id):
-    if not PHONE_RE.match(phone or ""): raise ApiError("bad_phone", "手机号格式不正确")
+def register(email, password, invite_code, device_id):
+    email = normalize_account(email)
+    if not EMAIL_RE.match(email): raise ApiError("bad_email", "请输入有效的邮箱地址")
     _check_password_strength(password)
     if not device_id or len(device_id) > 128: raise ApiError("bad_device", "设备标识缺失")
     invite_code = (invite_code or "").strip().upper()
     with db.tx() as c:
-        if not check_code(c, phone, "register", code):
-            c.execute("COMMIT"); c.execute("BEGIN" if db.is_pg() else "BEGIN IMMEDIATE")      # 保留错误计数
-            raise ApiError("bad_code", "验证码错误或已过期")
-        if c.execute("SELECT 1 FROM users WHERE phone=?", (phone,)).fetchone(): raise ApiError("phone_exists", "该手机号已注册")
+        if c.execute("SELECT 1 FROM users WHERE phone=?", (email,)).fetchone(): raise ApiError("email_exists", "该邮箱已注册,请直接登录")
         inviter = None
         if invite_code:
             inviter = c.execute("SELECT * FROM users WHERE invite_code=? AND status='active'", (invite_code,)).fetchone()
@@ -108,7 +114,7 @@ def register(phone, code, password, invite_code, device_id):
         device_seen = c.execute("SELECT 1 FROM devices WHERE device_id=?", (device_id,)).fetchone() is not None
         t = now()
         uid = db.insert_returning_id(c, "INSERT INTO users(phone,password_hash,invite_code,invited_by,created_at) VALUES(?,?,?,?,?)",
-                        (phone, _hash_pw(password), _new_invite_code(c), inviter["id"] if inviter else None, t))
+                        (email, _hash_pw(password), _new_invite_code(c), inviter["id"] if inviter else None, t))
         _touch_device(c, uid, device_id)
         reward_info = None
         if inviter:
@@ -129,18 +135,19 @@ def register(phone, code, password, invite_code, device_id):
         token = _new_session(c, uid, device_id)
     return {"token": token, "user_id": uid}
 
-def login(phone, password, device_id):
+def login(account, password, device_id):
     if not device_id: raise ApiError("bad_device", "设备标识缺失")
+    account = normalize_account(account)
     t = now()
     with db.tx() as c:
-        u = c.execute("SELECT * FROM users WHERE phone=?", (phone or "",)).fetchone()
-        if not u: raise ApiError("bad_credentials", "手机号或密码错误", 401)
+        u = c.execute("SELECT * FROM users WHERE phone=?", (account,)).fetchone()
+        if not u: raise ApiError("bad_credentials", "账号或密码错误", 401)
         if u["locked_until"] > t: raise ApiError("locked", "尝试次数过多,请 15 分钟后再试", 429)
         if not _check_pw(password or "", u["password_hash"]):
             fc = u["fail_count"] + 1
             c.execute("UPDATE users SET fail_count=?, locked_until=? WHERE id=?", (0 if fc >= 5 else fc, t + 900 if fc >= 5 else 0, u["id"]))
             c.execute("COMMIT"); c.execute("BEGIN" if db.is_pg() else "BEGIN IMMEDIATE")
-            raise ApiError("bad_credentials", "手机号或密码错误", 401)
+            raise ApiError("bad_credentials", "账号或密码错误", 401)
         if u["status"] != "active": raise ApiError("banned", "账号已被停用,请联系管理员", 403)
         c.execute("UPDATE users SET fail_count=0, locked_until=0 WHERE id=?", (u["id"],))
         _touch_device(c, u["id"], device_id)
@@ -242,7 +249,7 @@ def summary(user_id):
         member = c.execute("SELECT MAX(expires_at) m FROM grants WHERE user_id=? AND source='purchase' AND expires_at>?", (user_id, t)).fetchone()["m"]
         inv = c.execute("SELECT COUNT(*) n, COALESCE(SUM(rewarded),0) r FROM invites WHERE inviter_id=?", (user_id,)).fetchone()
         return {
-            "phone": u["phone"], "role": u["role"], "invite_code": u["invite_code"],
+            "phone": u["phone"], "email": u["phone"] if "@" in u["phone"] else "", "role": u["role"], "invite_code": u["invite_code"],
             "remaining": sum(g["quota_remaining"] for g in gs),
             "earliest_expiry": gs[0]["expires_at"] if gs else None,
             "member_expires_at": member, "is_member": member is not None,
@@ -291,9 +298,10 @@ def admin_reset_devices(admin_id, user_id):
         _audit(c, admin_id, "reset_devices", user_id, "")
 
 def ensure_admin():
-    phone, pw = os.environ.get("ADMIN_PHONE"), os.environ.get("ADMIN_PASSWORD")
+    phone, pw = os.environ.get("ADMIN_EMAIL") or os.environ.get("ADMIN_PHONE"), os.environ.get("ADMIN_PASSWORD")
     if not phone or not pw:
-        print("[WARN] 未设置 ADMIN_PHONE / ADMIN_PASSWORD,不会创建管理员账号"); return
+        print("[WARN] 未设置 ADMIN_EMAIL / ADMIN_PHONE / ADMIN_PASSWORD,不会创建管理员账号"); return
+    phone = normalize_account(phone)
     with db.tx() as c:
         u = c.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone()
         if u: c.execute("UPDATE users SET role='admin', password_hash=? WHERE id=?", (_hash_pw(pw), u["id"]))

@@ -30,14 +30,14 @@ async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET'
   const j=await r.json();if(r.status===401){sessionStorage.removeItem('adm');token=null;render();throw 0}if(!j.ok){toast(j.message||'操作失败');throw j}return j}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function render(){token?dash():loginView()}
-function loginView(){$('#app').innerHTML=`<div class="card login"><h3>管理员登录</h3><input id="ph" placeholder="手机号"><input id="pw" type="password" placeholder="密码"><button style="width:100%" onclick="doLogin()">登录</button></div>`}
+function loginView(){$('#app').innerHTML=`<div class="card login"><h3>管理员登录</h3><input id="ph" placeholder="邮箱 / 手机号"><input id="pw" type="password" placeholder="密码"><button style="width:100%" onclick="doLogin()">登录</button></div>`}
 async function doLogin(){const r=await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:$('#ph').value,password:$('#pw').value,device_id:'admin-web'})});const j=await r.json();
   if(!j.ok||j.role!=='admin'){return toast(j.ok?'该账号不是管理员':j.message)}token=j.token;sessionStorage.setItem('adm',token);render()}
 async function dash(){
   $('#app').innerHTML=`<header><b>会员管理后台</b><button class="g" onclick="sessionStorage.removeItem('adm');token=null;render()">退出</button></header><main>
   <div class="stats" id="st"></div><div class="card" style="margin-top:16px"><h3>创建试用账户</h3><p class="muted">直接创建登录账号（无需短信验证）并开通限时试用。试用期内可使用全部功能；报告份数填 -1 表示不限份数。</p>
-  <div class="row"><input id="new-phone" placeholder="手机号" style="width:150px"><input id="new-pw" type="text" placeholder="登录密码（6~64位）" style="width:170px"><label>报告份数 <input id="new-reports" type="number" min="-1" max="100" value="3" style="width:75px"></label><label>有效天数 <input id="new-days" type="number" min="1" max="90" value="7" style="width:75px"></label><input id="new-reason" placeholder="原因，如首批体验客户" style="flex:1"><button id="new-submit" onclick="createTrialUser()">创建试用账户</button></div></div><div class="card" style="margin-top:16px"><div class="row"><input id="q" placeholder="搜索手机号 / 邀请码" style="width:260px" onkeydown="if(event.key==='Enter')load()"><button onclick="load()">搜索</button></div>
-  <table><thead><tr><th>ID</th><th>手机号</th><th>身份</th><th>V1报告剩余</th><th>V1权限 / 到期</th><th>邀请码</th><th>最近登录</th></tr></thead><tbody id="tb"></tbody></table></div><div id="detail"></div></main>`;
+  <div class="row"><input id="new-phone" placeholder="邮箱 / 手机号" style="width:150px"><input id="new-pw" type="text" placeholder="登录密码（6~64位）" style="width:170px"><label>报告份数 <input id="new-reports" type="number" min="-1" max="100" value="3" style="width:75px"></label><label>有效天数 <input id="new-days" type="number" min="1" max="90" value="7" style="width:75px"></label><input id="new-reason" placeholder="原因，如首批体验客户" style="flex:1"><button id="new-submit" onclick="createTrialUser()">创建试用账户</button></div></div><div class="card" style="margin-top:16px"><div class="row"><input id="q" placeholder="搜索邮箱 / 手机号 / 邀请码" style="width:260px" onkeydown="if(event.key==='Enter')load()"><button onclick="load()">搜索</button></div>
+  <table><thead><tr><th>ID</th><th>账号（邮箱/手机号）</th><th>身份</th><th>V1报告剩余</th><th>V1权限 / 到期</th><th>邀请码</th><th>最近登录</th></tr></thead><tbody id="tb"></tbody></table></div><div id="detail"></div></main>`;
   await load();
   try{
     const s=await api('/admin/stats');
@@ -64,7 +64,7 @@ async function open_(id){cur=id;trialRequestId=rid();const u=await api('/admin/u
   $('#detail').scrollIntoView({behavior:'smooth'})}
 async function pay(){if(!confirm('确认已收到款项并开通?'))return;await api(`/admin/users/${cur}/payment`,{amount:+$('#amt').value,note:$('#note').value});toast('已开通');open_(cur);load()}
 async function grant(){await api(`/admin/users/${cur}/grant`,{quota:+$('#gq').value,days:+$('#gd').value,source:$('#gs').value,reason:$('#gr').value});toast('已发放');open_(cur);load()}
-async function createTrialUser(){const button=$('#new-submit');button.disabled=true;try{const phone=$('#new-phone').value.trim(),password=$('#new-pw').value;if(!phone||!password){toast('请填写手机号和密码');return}
+async function createTrialUser(){const button=$('#new-submit');button.disabled=true;try{const phone=$('#new-phone').value.trim(),password=$('#new-pw').value;if(!phone||!password){toast('请填写账号和密码');return}
   const j=await api('/admin/users',{phone,password,reports:+$('#new-reports').value,days:+$('#new-days').value,reason:$('#new-reason').value.trim(),request_id:rid()});
   toast(`试用账户已创建：${j.phone}`);$('#new-phone').value='';$('#new-pw').value='';$('#new-reason').value='';await load();await open_(j.user_id)}finally{button.disabled=false}}
 async function grantTrial(){const button=$('#trial-submit');button.disabled=true;try{await api(`/admin/v1/users/${cur}/trial`,{reports:+$('#trial-reports').value,days:+$('#trial-days').value,reason:$('#trial-reason').value,request_id:trialRequestId});toast('V1试用已发放，客户刷新账户即可使用');await open_(cur);await load()}finally{button.disabled=false}}

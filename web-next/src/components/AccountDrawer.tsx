@@ -72,7 +72,7 @@ export function AccountDrawer({ account }: { account: AccountInfo }) {
         <div className="flex-1 space-y-6 overflow-y-auto p-6">
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-medium text-slate-900">{account.phone}</span>
+              <span className="text-sm font-medium text-slate-900">{account.email || account.phone}</span>
               <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-medium text-blue-700">
                 {accessBadge}
               </span>

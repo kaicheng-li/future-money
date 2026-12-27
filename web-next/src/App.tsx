@@ -11,6 +11,7 @@ import {
   Activity,
   ShieldCheck,
   X,
+  ClipboardCheck,
 } from 'lucide-react';
 import { rpc, STAGE_LABELS } from './lib/api';
 import { useWorkbenchStore } from './store/useWorkbenchStore';
@@ -22,6 +23,7 @@ import { StrategyStudioView } from './views/StrategyStudioView';
 import { RunsCompareView } from './views/RunsCompareView';
 import { ReportVaultView } from './views/ReportVaultView';
 import { DataSpecsView } from './views/DataSpecsView';
+import { AuditView } from './views/AuditView';
 import type {
   AccountInfo,
   ActiveJob,
@@ -34,6 +36,7 @@ import type {
 const NAV_ITEMS = [
   { to: '/', label: '启动中心', icon: Compass },
   { to: '/studio', label: '策略工坊', icon: Sliders },
+  { to: '/audit', label: '成交记录体检', icon: ClipboardCheck },
   { to: '/runs', label: '运行与对比', icon: GitCompare },
   { to: '/reports', label: '报告档案库', icon: FileCheck2 },
   { to: '/data', label: '数据与合约', icon: Database },
@@ -160,7 +163,7 @@ function WorkbenchShell({ account }: { account: AccountInfo }) {
 
           <div className="flex items-center gap-3">
             <span className="hidden text-xs text-slate-500 sm:inline">
-              {account.phone} ·{' '}
+              {account.email || account.phone} ·{' '}
               {account.remaining < 0 ? '不限报告' : `余 ${account.remaining} 份报告`}
             </span>
             <button
@@ -196,6 +199,7 @@ function WorkbenchShell({ account }: { account: AccountInfo }) {
                 />
               }
             />
+            <Route path="/audit" element={<AuditView account={account} />} />
             <Route
               path="/runs"
               element={<RunsCompareView strategies={strategies} contracts={contracts} />}

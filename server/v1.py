@@ -91,8 +91,8 @@ def grant_trial(admin_id, user_id, reports, days, reason, request_id=""):
     return access(user_id)
 
 def create_trial_user(admin_id, phone, password, reports, days, reason, request_id=""):
-    """Create a trial account directly (no SMS) and grant its trial entitlement atomically."""
-    if not core.PHONE_RE.match(phone or ""): raise core.ApiError("bad_phone", "手机号格式不正确")
+    phone = core.normalize_account(phone)
+    if not core.valid_account(phone): raise core.ApiError("bad_account", "邮箱或手机号格式不正确")
     core._check_password_strength(password)
     _check_trial_range(reports, days)
     ref = "trial:" + (request_id or secrets.token_hex(16))
@@ -105,7 +105,7 @@ def create_trial_user(admin_id, phone, password, reports, days, reason, request_
             if user["phone"] != phone: raise core.ApiError("conflict", "请求标识已用于其他用户", 409)
             return {"user_id": user["id"], "phone": user["phone"], **access(user["id"])}
         if c.execute("SELECT 1 FROM users WHERE phone=?", (phone,)).fetchone():
-            raise core.ApiError("phone_exists", "该手机号已注册", 409)
+            raise core.ApiError("account_exists", "该账号已注册", 409)
         uid = db.insert_returning_id(c, "INSERT INTO users(phone,password_hash,invite_code,role,created_at) VALUES(?,?,?,'user',?)",
                         (phone, core._hash_pw(password), core._new_invite_code(c), core.now()))
         c.execute("INSERT INTO v1_entitlements(user_id,plan,reports,expires_at,order_id) VALUES(?,?,?,?,?)",

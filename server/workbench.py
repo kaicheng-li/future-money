@@ -12,7 +12,7 @@ from pathlib import Path
 from fastapi import APIRouter, Request, Body
 from fastapi.responses import FileResponse, Response, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-import cache, core, db, v1, tasks
+import cache, core, db, v1, tasks, audit
 from workbench_runtime import DATA
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -160,8 +160,8 @@ def rpc(request: Request, body: dict = Body(...)):
     if method=="auth.sendCode":core.send_code(p["phone"],p.get("purpose","register"));return {"ok":True,"data":{}}
     if method in ("auth.login","auth.register"):
         device=request.cookies.get("workbench_device") or secrets.token_hex(20)
-        if method=="auth.login": auth=core.login(p["phone"],p["password"],device)
-        else:auth=core.register(p["phone"],p["code"],p["password"],p.get("invite_code",""),device)
+        if method=="auth.login": auth=core.login(p.get("email") or p.get("phone"), p["password"], device)
+        else:auth=core.register(p.get("email") or p.get("phone"), p["password"], p.get("invite_code",""), device)
         response=JSONResponse({"ok":True,"data":account(auth["user_id"])})
         response.set_cookie("workbench_session",auth["token"],httponly=True,secure=os.getenv("COOKIE_SECURE", "0")=="1",samesite="strict")
         response.set_cookie("workbench_device",device,httponly=True,secure=os.getenv("COOKIE_SECURE", "0")=="1",samesite="strict",max_age=365*86400)
@@ -209,6 +209,39 @@ def rpc(request: Request, body: dict = Body(...)):
         if len(ids)>3:raise core.ApiError("compare_limit","最多比较3份报告")
         available={r["report"]["id"]:r for r in history(uid) if r.get("report")}
         data=[available[rid] for rid in ids if rid in available]
+    elif method=="audit.parse":
+        # 解析 CSV 文本，仅做字段校验，不运行体检
+        text=p.get("csv","")
+        if not text:raise core.ApiError("bad_request","请提供 csv 字段",400)
+        if len(text)>2*1024*1024:raise core.ApiError("too_large","CSV 文件不能超过 2 MB",400)
+        try:
+            trades=audit.parse_csv(text)
+        except ValueError as e:
+            raise core.ApiError("parse_error",str(e),400)
+        symbols=list({audit._extract_symbol(t["contract"]) for t in trades})
+        date_range=(min(t["entry_date"] for t in trades),max(t["exit_date"] for t in trades)) if trades else ("","")
+        data={"trade_count":len(trades),"symbols":symbols,"date_range":date_range,
+              "preview":[{k:v for k,v in t.items() if k!="_row"} for t in trades[:5]]}
+    elif method=="audit.run":
+        # 运行完整成交记录体检（消耗 1 次基础回测额度）
+        text=p.get("csv","")
+        if not text:raise core.ApiError("bad_request","请提供 csv 字段",400)
+        if len(text)>2*1024*1024:raise core.ApiError("too_large","CSV 文件不能超过 2 MB",400)
+        try:
+            trades=audit.parse_csv(text)
+        except ValueError as e:
+            raise core.ApiError("parse_error",str(e),400)
+        overrides=p.get("overrides") or {}
+        # 体检本身不阻塞，但调用快，直接在请求进程里跑
+        # （成交记录体检不运行 C++ 引擎，不需要 worker）
+        try:
+            result=audit.run_audit(trades,overrides)
+        except Exception as e:
+            raise core.ApiError("audit_error",f"体检运行失败：{e}",500)
+        data=result
+    elif method=="audit.contract_specs":
+        # 返回内置合约规格供前端展示 / 供用户覆盖
+        data=audit.CONTRACT_SPECS
     else:raise core.ApiError("no_method","未知接口",404)
     return {"ok":True,"data":data}
 
@@ -285,9 +318,10 @@ def report_file(rid:str,request:Request,download:bool=False):
 @router.get("/api/runs/{rid}/trades.csv")
 def export_csv(rid:str,request:Request):
     uid=user(request)["id"];run=next((r for r in history(uid) if r["id"]==rid),None)
-    if not run or not run["full"]:raise core.ApiError("no_export","完整体检后可导出交易CSV",403)
-    output=io.StringIO();rows=run["trades"]
-    writer=csv.DictWriter(output,fieldnames=list(rows[0]) if rows else ["entry_time","exit_time","net"]);writer.writeheader();writer.writerows(rows)
+    if not run:raise core.ApiError("no_export","运行记录不存在",404)
+    rows=run.get("trades") or []
+    fields=list(rows[0]) if rows else ["direction","lots","entry_time","exit_time","entry","exit","commission","slippage","net","holding_bars","entry_reason"]
+    output=io.StringIO();writer=csv.DictWriter(output,fieldnames=fields,extrasaction="ignore");writer.writeheader();writer.writerows(rows)
     return Response("\ufeff"+output.getvalue(),media_type="text/csv",headers={"Content-Disposition":f'attachment; filename="trades-{rid}.csv"'})
 
 def install(app):

@@ -8,6 +8,7 @@ import {
   Clock,
   Sparkles,
   CheckCircle2,
+  ClipboardCheck,
 } from 'lucide-react';
 import { fmtNum, fmtPct, STAGE_LABELS } from '../lib/api';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -64,8 +65,8 @@ export function StartHubView({ account, strategies, runs, reports }: Props) {
           </div>
         </div>
 
-        {/* 3 Scenario Entry Cards */}
-        <div className="mt-6 grid gap-4 md:grid-cols-3">
+        {/* 4 Scenario Entry Cards */}
+        <div className="mt-6 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           <button
             onClick={() => quickStart(strategies[2]?.key || strategies[0]?.key || 'dual-ma')}
             className="group flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-5 text-left transition hover:border-blue-500 hover:bg-blue-50/40"
@@ -107,6 +108,26 @@ export function StartHubView({ account, strategies, runs, reports }: Props) {
           </button>
 
           <button
+            onClick={() => navigate('/audit')}
+            className="group flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-5 text-left transition hover:border-violet-500 hover:bg-violet-50/40"
+          >
+            <div>
+              <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-violet-600 text-white">
+                <ClipboardCheck className="h-5 w-5" />
+              </div>
+              <h3 className="mt-4 text-base font-semibold text-slate-900">
+                3. 外部成交记录体检
+              </h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+                上传从其他平台导出的成交 CSV，自动复核手续费、验证成交价真实性、检测统计不可能的完美时机。
+              </p>
+            </div>
+            <span className="mt-4 inline-flex items-center gap-1 text-xs font-semibold text-violet-600 group-hover:translate-x-0.5">
+              导入成交记录 <ArrowRight className="h-3.5 w-3.5" />
+            </span>
+          </button>
+
+          <button
             onClick={() => navigate('/runs')}
             className="group flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-5 text-left transition hover:border-indigo-500 hover:bg-indigo-50/40"
           >
@@ -115,7 +136,7 @@ export function StartHubView({ account, strategies, runs, reports }: Props) {
                 <GitCompare className="h-5 w-5" />
               </div>
               <h3 className="mt-4 text-base font-semibold text-slate-900">
-                3. 历史对比与报告档案
+                4. 历史对比与报告档案
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
                 查看所有历史回测摘要，勾选最多 3 份记录并排对比收益风险指标，或导出正式 HTML / PDF 报告。
@@ -134,6 +155,7 @@ export function StartHubView({ account, strategies, runs, reports }: Props) {
             ['选策略与品种', '/studio'],
             ['确认真实成本假设', '/data'],
             ['并发回测 / 六项体检', '/studio'],
+            ['外部成交记录体检', '/audit'],
             ['对比与存档验真', '/reports'],
           ].map(([label, path], idx) => (
             <button

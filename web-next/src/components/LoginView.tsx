@@ -2,16 +2,13 @@ import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck, Activity, Layers } from 'lucide-react';
 import { rpc } from '../lib/api';
-import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export function LoginView() {
   const [isRegister, setIsRegister] = useState(false);
-  const [phone, setPhone] = useState('');
-  const [code, setCode] = useState('');
+  const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
   const [inviteCode, setInviteCode] = useState('');
   const [error, setError] = useState('');
-  const pushToast = useWorkbenchStore((s) => s.pushToast);
   const qc = useQueryClient();
 
   const authMutation = useMutation({
@@ -19,20 +16,14 @@ export function LoginView() {
       rpc(
         isRegister ? 'auth.register' : 'auth.login',
         isRegister
-          ? { phone, code, password, invite_code: inviteCode }
-          : { phone, password },
+          ? { email: account.trim(), password, invite_code: inviteCode }
+          : { email: account.trim(), password },
       ),
     onSuccess: (data) => {
       setError('');
       qc.setQueryData(['account'], data);
       qc.invalidateQueries({ queryKey: ['account'] });
     },
-    onError: (e: Error) => setError(e.message),
-  });
-
-  const smsMutation = useMutation({
-    mutationFn: () => rpc('auth.sendCode', { phone, purpose: 'register' }),
-    onSuccess: () => pushToast('验证码已发送，请注意查收短信', 'success'),
     onError: (e: Error) => setError(e.message),
   });
 
@@ -98,39 +89,25 @@ export function LoginView() {
 
           <div className="space-y-3.5">
             <div>
-              <label className="block text-xs font-medium text-slate-700">手机号</label>
+              <label className="block text-xs font-medium text-slate-700">
+                {isRegister ? '邮箱' : '邮箱 / 手机号'}
+              </label>
               <input
-                type="tel"
+                type="text"
+                inputMode="email"
+                autoComplete={isRegister ? 'email' : 'username'}
                 required
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                placeholder="请输入 11 位手机号"
+                value={account}
+                onChange={(e) => setAccount(e.target.value)}
+                placeholder={isRegister ? 'name@example.com' : '已注册的邮箱或手机号'}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
               />
+              {isRegister && (
+                <p className="mt-1 text-[11px] text-slate-400">
+                  直接使用邮箱创建账号，无需验证码
+                </p>
+              )}
             </div>
-
-            {isRegister && (
-              <div>
-                <label className="block text-xs font-medium text-slate-700">短信验证码</label>
-                <div className="mt-1 flex gap-2">
-                  <input
-                    required
-                    value={code}
-                    onChange={(e) => setCode(e.target.value)}
-                    placeholder="6 位验证码"
-                    className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={!phone || smsMutation.isPending}
-                    onClick={() => smsMutation.mutate()}
-                    className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    发送验证码
-                  </button>
-                </div>
-              </div>
-            )}
 
             <div>
               <label className="block text-xs font-medium text-slate-700">密码</label>

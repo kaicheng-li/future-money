@@ -6,6 +6,7 @@ export interface PlanSpec {
 
 export interface AccountInfo {
   phone: string;
+  email?: string;
   role: string;
   invite_code?: string;
   remaining: number;

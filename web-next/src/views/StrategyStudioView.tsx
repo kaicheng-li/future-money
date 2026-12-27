@@ -380,28 +380,26 @@ export function StrategyStudioView({ account, strategies, contracts }: Props) {
                   {runDetail.query?.start} ~ {runDetail.query?.end} · {runDetail.provider}
                 </div>
               </div>
-              {runDetail.full && (
-                <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2">
+                <a
+                  href={`/api/runs/${runDetail.id}/trades.csv`}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  CSV
+                </a>
+                {runDetail.report?.verifyUrl && (
                   <a
-                    href={`/api/runs/${runDetail.id}/trades.csv`}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    href={runDetail.report.verifyUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
                   >
-                    <Download className="h-3.5 w-3.5" />
-                    CSV
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    验真
                   </a>
-                  {runDetail.report?.verifyUrl && (
-                    <a
-                      href={runDetail.report.verifyUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      验真
-                    </a>
-                  )}
-                </div>
-              )}
+                )}
+              </div>
             </div>
 
             {/* KPI Strip */}

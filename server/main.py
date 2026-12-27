@@ -40,16 +40,20 @@ def admin_user(u=Depends(current_user)):
 
 # ---------- 认证 ----------
 class SmsReq(BaseModel): phone: str; purpose: str = "register"
-class RegisterReq(BaseModel): phone: str; code: str; password: str; invite_code: str = ""; device_id: str
-class LoginReq(BaseModel): phone: str; password: str; device_id: str
+class RegisterReq(BaseModel):
+    email: Optional[str] = None; phone: Optional[str] = None; code: str = ""
+    password: str; invite_code: str = ""; device_id: str
+class LoginReq(BaseModel):
+    email: Optional[str] = None; phone: Optional[str] = None
+    password: str; device_id: str
 class ResetReq(BaseModel): phone: str; code: str; new_password: str
 
 @app.post("/auth/sms/send")
 def sms_send(r: SmsReq): core.send_code(r.phone, r.purpose); return {"ok": True}
 @app.post("/auth/register")
-def register(r: RegisterReq): return {"ok": True, **core.register(r.phone, r.code, r.password, r.invite_code, r.device_id)}
+def register(r: RegisterReq): return {"ok": True, **core.register(r.email or r.phone, r.password, r.invite_code, r.device_id)}
 @app.post("/auth/login")
-def login(r: LoginReq): return {"ok": True, **core.login(r.phone, r.password, r.device_id)}
+def login(r: LoginReq): return {"ok": True, **core.login(r.email or r.phone, r.password, r.device_id)}
 @app.post("/auth/reset_password")
 def reset(r: ResetReq): core.reset_password(r.phone, r.code, r.new_password); return {"ok": True}
 @app.post("/auth/logout")
